@@ -15,12 +15,12 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import datetime
 import logging
-import os
-import re
+from os.path import basename, join
+from re import sub
+from typing import Optional
 
-from tornado.ioloop import IOLoop
+from tornado import gen
 from tornado.web import HTTPError
 
 from motioneye import (
@@ -42,11 +42,42 @@ class PictureHandler(BaseHandler):
     def compute_etag(self):
         return None
 
-    async def get(self, camera_id, op, filename=None, group=None):
-        if camera_id is not None:
-            camera_id = int(camera_id)
-            if camera_id not in config.get_camera_ids():
-                raise HTTPError(404, 'no such camera')
+    async def get(
+        self,
+        camera_id: str,
+        op,
+        filename: Optional[str] = None,
+        group: Optional[str] = None,
+    ):
+        camera_id = int(camera_id)  # type: ignore[assignment]
+        if camera_id not in config.get_camera_ids():
+            raise HTTPError(404, 'no such camera')
+
+        if group == '/':  # ungrouped
+            group = ''
+
+        camera_config: dict = config.get_camera(camera_id)
+        utils.validate_paths(
+            filename,
+            group,
+            target_dir=(
+                camera_config['target_dir']
+                if utils.is_local_motion_camera(camera_config)
+                else None
+            ),
+        )
+
+        # block access to admin-only cameras for non-admin users
+        if (
+            camera_config.get('@admin_only')
+            and self.current_user not in ['admin', 'peer']
+            # except local camera frames which imply a login prompt and own admin-only check
+            and not (op == 'frame' and utils.is_local_motion_camera(camera_config))
+        ):
+            raise HTTPError(
+                403,
+                f'GET access denied to admin-only camera "{camera_id}" for operation "{op}"',
+            )
 
         if op == 'current':
             await self.current(camera_id)
@@ -72,14 +103,40 @@ class PictureHandler(BaseHandler):
         else:
             raise HTTPError(400, 'unknown operation')
 
-    async def post(self, camera_id, op, filename=None, group=None):
+    async def post(
+        self,
+        camera_id: str,
+        op,
+        filename: Optional[str] = None,
+        group: Optional[str] = None,
+    ):
+        camera_id = int(camera_id)  # type: ignore[assignment]
+        if camera_id not in config.get_camera_ids():
+            raise HTTPError(404, 'no such camera')
+
         if group == '/':  # ungrouped
             group = ''
 
-        if camera_id is not None:
-            camera_id = int(camera_id)
-            if camera_id not in config.get_camera_ids():
-                raise HTTPError(404, 'no such camera')
+        camera_config: dict = config.get_camera(camera_id)
+        utils.validate_paths(
+            filename,
+            group,
+            target_dir=(
+                camera_config['target_dir']
+                if utils.is_local_motion_camera(camera_config)
+                else None
+            ),
+        )
+
+        # block access to admin-only cameras for non-admin users
+        if camera_config.get('@admin_only') and self.current_user not in [
+            'admin',
+            'peer',
+        ]:
+            raise HTTPError(
+                403,
+                f'POST access denied to admin-only camera "{camera_id}" for operation "{op}"',
+            )
 
         if op == 'delete':
             await self.delete(camera_id, filename)
@@ -91,6 +148,7 @@ class PictureHandler(BaseHandler):
             raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth(prompt=False)
+    @BaseHandler.peer_allowed()
     async def current(self, camera_id, retry=0):
         self.set_header('Content-Type', 'image/jpeg')
         self.set_header('Cache-Control', 'no-store, must-revalidate')
@@ -115,12 +173,8 @@ class PictureHandler(BaseHandler):
             # get_current_picture() will make sure to start a client, but a jpeg frame is not available right away;
             # wait at most 5 seconds and retry every 200 ms.
             if not picture and retry < 25:
-                return IOLoop.current().add_timeout(
-                    datetime.timedelta(seconds=0.2),
-                    self.current,
-                    camera_id=camera_id,
-                    retry=retry + 1,
-                )
+                await gen.sleep(0.2)
+                return await self.current(camera_id=camera_id, retry=retry + 1)
 
             self.set_cookie(
                 'motion_detected_' + camera_id_str,
@@ -154,18 +208,24 @@ class PictureHandler(BaseHandler):
             raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth()
+    @BaseHandler.peer_allowed()
     async def list(self, camera_id):
         logging.debug(f'listing pictures for camera {camera_id}')
 
         camera_config = config.get_camera(camera_id)
         if utils.is_local_motion_camera(camera_config):
+            # Get with_stat parameter from query string, default to True
+            # Only 'false' is treated as false, everything else is true
+            with_stat = self.get_argument('with_stat', 'true').lower() != 'false'
+
             media_list = await mediafiles.list_media(
                 camera_config,
                 media_type='picture',
                 prefix=self.get_argument('prefix', None),
+                with_stat=with_stat,
             )
             if media_list is None:
-                self.finish_json({'error': 'Failed to get movies list.'})
+                return self.finish_json({'error': 'Failed to get movies list.'})
 
             return self.finish_json(
                 {'mediaList': media_list, 'cameraName': camera_config['camera_name']}
@@ -205,7 +265,7 @@ class PictureHandler(BaseHandler):
                 camera_id=camera_id,
                 camera_config=camera_config,
                 title=self.get_argument('title', camera_config.get('camera_name', '')),
-                admin_username=config.get_main().get('@admin_username'),
+                current_user=self.current_user,
                 static_path='../../../static/',
             )
 
@@ -218,6 +278,7 @@ class PictureHandler(BaseHandler):
                     camera_id=camera_id,
                     camera_config=camera_config,
                     title=self.get_argument('title', ''),
+                    current_user=self.current_user,
                 )
 
             # issue a fake motion_camera_ui_to_dict() call to transform
@@ -230,10 +291,11 @@ class PictureHandler(BaseHandler):
                 camera_id=camera_id,
                 camera_config=remote_config,
                 title=self.get_argument('title', remote_config['camera_name']),
-                admin_username=config.get_main().get('@admin_username'),
+                current_user=self.current_user,
             )
 
     @BaseHandler.auth()
+    @BaseHandler.peer_allowed()
     async def download(self, camera_id, filename):
         logging.debug(
             'downloading picture {filename} of camera {id}'.format(
@@ -245,9 +307,7 @@ class PictureHandler(BaseHandler):
         if utils.is_local_motion_camera(camera_config):
             content = mediafiles.get_media_content(camera_config, filename, 'picture')
 
-            pretty_filename = (
-                camera_config['camera_name'] + '_' + os.path.basename(filename)
-            )
+            pretty_filename = camera_config['camera_name'] + '_' + basename(filename)
             self.set_header('Content-Type', 'image/jpeg')
             self.set_header(
                 'Content-Disposition', 'attachment; filename=' + pretty_filename + ';'
@@ -268,7 +328,7 @@ class PictureHandler(BaseHandler):
                     }
                 )
 
-            pretty_filename = os.path.basename(
+            pretty_filename = basename(
                 filename
             )  # no camera name available w/o additional request
             self.set_header('Content-Type', 'image/jpeg')
@@ -282,6 +342,7 @@ class PictureHandler(BaseHandler):
             raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth()
+    @BaseHandler.peer_allowed()
     async def preview(self, camera_id, filename):
         logging.debug(
             'previewing picture {filename} of camera {id}'.format(
@@ -305,7 +366,7 @@ class PictureHandler(BaseHandler):
             else:
                 self.set_header('Content-Type', 'image/svg+xml')
                 content = open(
-                    os.path.join(settings.STATIC_PATH, 'img', 'no-preview.svg'), 'rb'
+                    join(settings.STATIC_PATH, 'img', 'no-preview.svg'), 'rb'
                 ).read()
 
             return self.finish(content)
@@ -325,7 +386,7 @@ class PictureHandler(BaseHandler):
             else:
                 self.set_header('Content-Type', 'image/svg+xml')
                 content = open(
-                    os.path.join(settings.STATIC_PATH, 'img', 'no-preview.svg')
+                    join(settings.STATIC_PATH, 'img', 'no-preview.svg')
                 ).read()
 
             return self.finish(content)
@@ -334,6 +395,7 @@ class PictureHandler(BaseHandler):
             raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth(admin=True)
+    @BaseHandler.peer_allowed()
     async def delete(self, camera_id, filename):
         logging.debug(
             'deleting picture {filename} of camera {id}'.format(
@@ -369,6 +431,7 @@ class PictureHandler(BaseHandler):
             raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth()
+    @BaseHandler.peer_allowed()
     async def zipped(self, camera_id, group):
         key = self.get_argument('key', None)
         camera_config = config.get_camera(camera_id)
@@ -390,7 +453,7 @@ class PictureHandler(BaseHandler):
                     raise HTTPError(404, 'no such key')
 
                 pretty_filename = camera_config['camera_name'] + '_' + group
-                pretty_filename = re.sub('[^a-zA-Z0-9]', '_', pretty_filename)
+                pretty_filename = sub('[^a-zA-Z0-9]', '_', pretty_filename)
 
                 self.set_header('Content-Type', 'application/zip')
                 self.set_header(
@@ -442,7 +505,7 @@ class PictureHandler(BaseHandler):
                         group=group or 'ungrouped', id=camera_id, key=key
                     )
                 )
-                self.finish_json({'key': key})
+                return self.finish_json({'key': key})
 
             elif utils.is_remote_camera(camera_config):
                 resp = await remote.make_zipped_content(
@@ -464,6 +527,7 @@ class PictureHandler(BaseHandler):
                 raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth()
+    @BaseHandler.peer_allowed()
     async def timelapse(self, camera_id, group):
         key = self.get_argument('key', None)
         check = self.get_argument('check', False)
@@ -486,7 +550,7 @@ class PictureHandler(BaseHandler):
                     raise HTTPError(404, 'no such key')
 
                 pretty_filename = camera_config['camera_name'] + '_' + group
-                pretty_filename = re.sub('[^a-zA-Z0-9]', '_', pretty_filename)
+                pretty_filename = sub('[^a-zA-Z0-9]', '_', pretty_filename)
                 filename_ext = mediafiles.FFMPEG_EXT_MAPPING.get(
                     camera_config['movie_codec'], 'avi'
                 )
@@ -555,10 +619,10 @@ class PictureHandler(BaseHandler):
                     return self.finish_json({'error': msg})
 
                 if resp.result['progress'] == -1 and resp.result.get('key'):
-                    self.finish_json({'key': resp.result['key'], 'progress': -1})
+                    return self.finish_json({'key': resp.result['key'], 'progress': -1})
 
                 else:
-                    self.finish_json(resp.result)
+                    return self.finish_json(resp.result)
 
             else:  # assuming simple mjpeg camera
                 raise HTTPError(400, 'unknown operation')
@@ -627,6 +691,7 @@ class PictureHandler(BaseHandler):
                 raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth(admin=True)
+    @BaseHandler.peer_allowed()
     async def delete_all(self, camera_id, group):
         logging.debug(
             'deleting picture group "{group}" of camera {id}'.format(
