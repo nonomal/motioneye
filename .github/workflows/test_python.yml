@@ -14,41 +14,23 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login != github.event.pull_request.base.repo.owner.login
     strategy:
       matrix:
-        include:
-          # https://packages.ubuntu.com/search?suite=all&arch=any&searchon=names&keywords=python3
-          - { dist: 'ubuntu-22.04', python: '3.10.6' }
-          - { dist: 'ubuntu-24.04', python: '3.12.3' }
-          - { dist: 'ubuntu-22.04-arm', python: '3.10.6' }
-          - { dist: 'ubuntu-24.04-arm', python: '3.12.3' }
-      fail-fast: false
-    runs-on: ${{ matrix.dist }}
-    name: "Test on ${{ matrix.dist }}"
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-26.04' }}
+    name: ${{ matrix.python }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - if: matrix.dist == 'ubuntu-22.04' || matrix.dist == 'ubuntu-24.04'
-        run: sudo apt-mark hold grub-efi-amd64-signed # GRUB does not always find the drive it was configured for
-      - name: Ubuntu Noble workarounds
-        if: matrix.dist == 'ubuntu-24.04' || matrix.dist == 'ubuntu-24.04-arm'
-        run: |
-          # https://github.com/actions/runner-images/pull/9956
-          sudo apt-get autopurge needrestart
-          # error: externally-managed-environment
-          echo -e '[global]\nbreak-system-packages=true' | sudo tee /etc/pip.conf
-      - run: sudo apt-get -q update
-      - run: sudo DEBIAN_FRONTEND="noninteractive" apt-get -qq --no-install-recommends dist-upgrade
-      - run: sudo DEBIAN_FRONTEND="noninteractive" apt-get -qq --no-install-recommends install
-             curl gcc ffmpeg libcurl4-openssl-dev libssl-dev motion v4l-utils
-      - run: python3 -m pip install --upgrade pip setuptools wheel
-      - run: python3 -m pip install --upgrade build mypy pytest
+          check-latest: true
+      # --only-deps is supported from pip 26.2 on, which requires Python >=3.10
+      - run: pip install -U mypy pytest setuptools build 'tornado>=6.5.8' jinja2 pillow pycurl types-pycurl babel boto3 boto3-stubs argon2-cffi
+        id: deps
+      - run: mypy .
+      - run: pytest
+        if: always() && steps.deps.outcome == 'success'
       - run: python3 -m build
-      - run: python3 -m pip install .
-      - run: mkdir --parents --verbose .mypy_cache
-      - run: mypy --ignore-missing-imports --install-types --non-interactive --exclude build/ . || true
-      - run: pytest --ignore=tests/test_utils/test_mjpeg.py
-                    --ignore=tests/test_utils/test_rtmp.py . || true
-      - run: pytest --fixtures tests/test_utils/test_mjpeg.py || true
-      - run: pytest --fixtures tests/test_utils/test_rtmp.py  || true
-      - run: pytest . || pytest --doctest-modules . || true
+        if: always() && steps.deps.outcome == 'success'
+        id: build
+      - run: pip install -U dist/*.whl
+        if: always() && steps.build.outcome == 'success'

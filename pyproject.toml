@@ -5,15 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "motioneye"
 dynamic = ["version"]
+# sync with .github/workflows/test_python.yml
 dependencies = [
-  "tornado>=6.5.0",
+  "tornado>=6.5.8",
   "jinja2",
   "pillow",
-  "pycurl",
   "babel",
-  "boto3",
+  "argon2-cffi",
 ]
-requires-python = ">=3.7"
+requires-python = ">=3.9"
 authors = [
   {name = "Calin Crisan", email = "ccrisan@gmail.com"},
   {name = "Jean Michault"},
@@ -32,6 +32,11 @@ classifiers = [
   "Topic :: Multimedia :: Video :: Capture",
 ]
 
+[project.optional-dependencies]
+# the modules of single upload services, imported when such an upload runs
+s3 = ["boto3"]
+sftp = ["pycurl"]
+
 [project.urls]
 Homepage = "https://github.com/motioneye-project/motioneye"
 Source = "https://github.com/motioneye-project/motioneye"
@@ -47,7 +52,7 @@ packages = ["motioneye"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-motioneye = ["extra/*", "static/*.*", "static/*/*", "templates/*", "scripts/*", "controls/*", "handlers/*", "utils/*", "locale/*/LC_MESSAGES/*.mo"]
+motioneye = ["openapi.json", "extra/*", "static/*.*", "static/*/*", "templates/*", "scripts/*", "controls/*", "handlers/*", "utils/*", "locale/*/LC_MESSAGES/*.mo"]
 
 [tool.setuptools.dynamic]
 version = {attr = "motioneye.VERSION"}
@@ -55,3 +60,30 @@ version = {attr = "motioneye.VERSION"}
 [tool.codespell]
 ignore-words-list = "ot"
 skip = "*.html,*.js,*.json,*.po,*.pot"
+
+[tool.ruff]
+builtins = ["_"]
+target-version = "py39"
+
+[tool.ruff.format]
+quote-style = "preserve"
+
+[tool.ruff.lint]
+# C901 and E501 as flake8 had them, I as isort, UP as pyupgrade, S as bandit,
+# RET as the flake8-return rules flake8 was to get (R501 to R508)
+extend-select = ["C901", "E501", "I", "UP", "S", "RET"]
+# S as bandit skipped them: hardcoded password, import subprocess,
+# subprocess.run(..., shell=False)
+ignore = ["E722", "LOG015", "BLE001", "S105", "S404", "S603"]
+
+[tool.ruff.lint.per-file-ignores]
+# the requests built here are opened by utils.urlopen(), which allows only http and https
+"motioneye/uploadservices.py" = ["S310"]
+"motioneye/webhook.py" = ["S310"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 68
+
+[tool.ruff.lint.pycodestyle]
+# only for E501, the formatter keeps its own line length
+max-line-length = 125

@@ -15,28 +15,29 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import datetime
+import asyncio
 import json
 import logging
-import os
-import socket
+import ssl
+from datetime import datetime
+from socket import gethostname
+from urllib.parse import urlparse
 
-from tornado.ioloop import IOLoop
 from tornado.web import HTTPError
 
 from motioneye import (
     config,
+    mediafiles,
     meyectl,
+    migration,
     motionctl,
     remote,
     settings,
-    tasks,
     template,
     uploadservices,
     utils,
 )
-from motioneye.controls import mmalctl, smbctl, tzctl, v4l2ctl
-from motioneye.controls.powerctl import PowerControl
+from motioneye.controls import mmalctl, smbctl, v4l2ctl
 from motioneye.handlers.base import BaseHandler
 from motioneye.utils.mjpeg import test_mjpeg_url
 from motioneye.utils.rtmp import test_rtmp_url
@@ -46,7 +47,34 @@ __all__ = ('ConfigHandler',)
 
 
 class ConfigHandler(BaseHandler):
-    async def get(self, camera_id=None, op=None):
+    # fields visible to the normal/surveillance user
+    # the handler and the service of the upload service test waiting for its result
+    _upload_service_test_info: 'tuple[ConfigHandler, str] | None' = None
+
+    _NON_ADMIN_CAMERA_FIELDS = frozenset(
+        {
+            'id',
+            'name',
+            'enabled',
+            'proto',
+            'actions',
+            'streaming_framerate',
+            'streaming_server_resize',
+            'url',  # only for simple mjpeg cameras
+        }
+    )
+
+    def _sanitize_camera_on_usertype(self, camera: dict) -> dict:
+        if self.current_user in ['admin', 'peer']:
+            return camera
+
+        return {
+            key: value
+            for key, value in camera.items()
+            if key in self._NON_ADMIN_CAMERA_FIELDS
+        }
+
+    async def get(self, camera_id=None, op=None) -> None:
         config.invalidate_monitor_commands()
 
         if camera_id is not None:
@@ -56,20 +84,21 @@ class ConfigHandler(BaseHandler):
             await self.get_config(camera_id)
             return
 
-        elif op == 'list':
+        if op == 'list':
             await self.list()
             return
 
-        elif op == 'backup':
-            return self.backup()
+        if op == 'backup':
+            self.backup()
+            return
 
-        elif op == 'authorize':
-            return self.authorize(camera_id)
+        if op == 'authorize':
+            await self.authorize(camera_id)
+            return
 
-        else:
-            raise HTTPError(400, 'unknown operation')
+        raise HTTPError(400, 'unknown operation')
 
-    async def post(self, camera_id=None, op=None):
+    async def post(self, camera_id=None, op=None) -> None:
         if camera_id is not None:
             camera_id = int(camera_id)
 
@@ -77,24 +106,92 @@ class ConfigHandler(BaseHandler):
             await self.set_config(camera_id)
             return
 
-        elif op == 'add':
+        if op == 'add':
             await self.add_camera()
             return
 
-        elif op == 'rem':
-            return self.rem_camera(camera_id)
+        if op == 'rem':
+            self.rem_camera(camera_id)
+            return
 
-        elif op == 'restore':
-            return self.restore()
+        if op == 'restore':
+            self.restore()
+            return
 
-        elif op == 'test':
+        if op == 'list':
+            await self.list()
+            return
+
+        if op == 'credentials':
+            await self.set_credentials(camera_id)
+            return
+
+        if op == 'test':
             await self.test(camera_id)
+            return
 
-        else:
-            raise HTTPError(400, 'unknown operation')
+        raise HTTPError(400, 'unknown operation')
 
     @BaseHandler.auth(admin=True)
-    async def get_config(self, camera_id):
+    async def set_credentials(self, camera_id) -> None:
+        if camera_id not in config.get_camera_ids():
+            raise HTTPError(404, 'no such camera')
+
+        try:
+            data = json.loads(self.request.body)
+        except Exception as e:
+            logging.error(f'could not decode json: {e}')
+            raise HTTPError(400, 'invalid json body')
+
+        url = data.get('url')
+        if not url:
+            raise HTTPError(400, 'url is required')
+
+        local_config = config.get_camera(camera_id)
+
+        if utils.is_remote_camera(local_config):
+            parsed = urlparse(url)
+            local_config['@scheme'] = parsed.scheme or 'http'
+            local_config['@host'] = parsed.hostname or ''
+            local_config['@port'] = str(parsed.port) if parsed.port is not None else ''
+            local_config['@path'] = parsed.path or '/'
+            if data.get('remote_secret'):
+                local_config['@remote_secret'] = data['remote_secret']
+            if data.get('remote_verify') is not None:
+                local_config['@remote_verify'] = utils.verify_setting(
+                    data['remote_verify']
+                )
+            config.set_camera(camera_id, local_config)
+            self.finish_json()
+            return
+
+        if utils.is_simple_mjpeg_camera(local_config):
+            local_config['@url'] = url
+            config.set_camera(camera_id, local_config)
+            self.finish_json()
+            return
+
+        if utils.is_net_camera(local_config):
+            local_config['netcam_url'] = url
+
+            username = data.get('username') or ''
+            password = data.get('password') or ''
+            if 'username' in data or 'password' in data:
+                local_config['netcam_userpass'] = config.make_netcam_userpass(
+                    url, username, password, camera_id
+                )
+
+            config.set_camera(camera_id, local_config)
+            motionctl.stop()
+            motionctl.start()
+            self.finish_json()
+            return
+
+        raise HTTPError(400, 'unsupported camera type for credential update')
+
+    @BaseHandler.auth(admin=True)
+    @BaseHandler.peer_allowed()
+    async def get_config(self, camera_id) -> None:
         if camera_id:
             logging.debug(f'getting config for camera {camera_id}')
 
@@ -105,43 +202,59 @@ class ConfigHandler(BaseHandler):
             if utils.is_local_motion_camera(local_config):
                 ui_config = config.motion_camera_dict_to_ui(local_config)
 
-                return self.finish_json(ui_config)
+                self.finish_json(ui_config)
+                return
 
-            elif utils.is_remote_camera(local_config):
+            if utils.is_remote_camera(local_config):
                 resp = await remote.get_config(local_config)
                 if resp.error:
-                    msg = 'Failed to get remote camera configuration for {url}: {msg}.'.format(
-                        url=remote.pretty_camera_url(local_config), msg=resp.error
+                    msg = f'failed to get remote camera config for {remote.pretty_camera_url(local_config)}: {resp.error}'
+                    self.finish_json(
+                        {
+                            'error': msg,
+                            'connection_failed': True,
+                            'connection_url': remote.pretty_camera_url(
+                                local_config, camera=False
+                            ),
+                            'remote_verify': local_config.get('@remote_verify', True),
+                        }
                     )
-                    return self.finish_json_with_error(msg)
+                    return
 
                 for key, value in list(local_config.items()):
+                    if key == '@remote_secret':
+                        continue
                     resp.remote_ui_config[key.replace('@', '')] = value
 
                 # replace the real device url with the remote camera path
                 resp.remote_ui_config['device_url'] = remote.pretty_camera_url(
                     local_config
                 )
-                return self.finish_json(resp.remote_ui_config)
+                self.finish_json(resp.remote_ui_config)
+                return
 
-            else:  # assuming simple mjpeg camera
-                ui_config = config.simple_mjpeg_camera_dict_to_ui(local_config)
+            # assuming simple mjpeg camera
+            ui_config = config.simple_mjpeg_camera_dict_to_ui(local_config)
 
-                return self.finish_json(ui_config)
+            self.finish_json(ui_config)
+            return
 
-        else:
-            logging.debug('getting main config')
+        if self.current_user != 'admin':
+            raise HTTPError(403, 'access denied to read the main config')
 
-            ui_config = config.main_dict_to_ui(config.get_main())
-            return self.finish_json(ui_config)
+        logging.debug('getting main config')
+
+        ui_config = config.main_dict_to_ui(config.get_main())
+        self.finish_json(ui_config)
 
     @BaseHandler.auth(admin=True)
-    async def set_config(self, camera_id):
+    @BaseHandler.peer_allowed()
+    async def set_config(self, camera_id) -> None:
         try:
             ui_config = json.loads(self.request.body)
 
         except Exception as e:
-            logging.error(f'could not decode json: {str(e)}')
+            logging.error(f'could not decode json: {e}')
 
             raise
 
@@ -162,18 +275,33 @@ class ConfigHandler(BaseHandler):
                 on_finish(None, True)  # (no error, motion needs restart)
 
             elif utils.is_remote_camera(local_config):
+                if ui_config.get('connection_failed'):
+                    # a placeholder for an unreachable camera, posted back as it
+                    # was listed: there is nothing in it to save
+                    on_finish(
+                        'the remote camera could not be reached, nothing was saved',
+                        False,
+                    )
+                    return
+
                 # update the camera locally
                 local_config['@enabled'] = ui_config['enabled']
+                if ui_config.get('admin_only') is not None:
+                    local_config['@admin_only'] = bool(ui_config.get('admin_only'))
+                if ui_config.get('remote_verify') is not None:
+                    local_config['@remote_verify'] = utils.verify_setting(
+                        ui_config['remote_verify']
+                    )
                 config.set_camera(camera_id, local_config)
 
                 if 'name' in ui_config:
-
-                    def on_finish_wrapper(e=None):
-                        return on_finish(e, False)
-
                     ui_config['enabled'] = True  # never disable the camera remotely
+                    ui_config.pop(
+                        'admin_only', None
+                    )  # local-only setting do not send to remote
+                    ui_config.pop('remote_verify', None)
                     result = await remote.set_config(local_config, ui_config)
-                    return on_finish(result, False)
+                    on_finish(result, False)
 
                 else:
                     # when the ui config supplied has only the enabled state
@@ -191,6 +319,9 @@ class ConfigHandler(BaseHandler):
                 on_finish(None, False)  # (no error, motion doesn't need restart)
 
         def set_main_config(ui_config):
+            if self.current_user != 'admin':
+                raise HTTPError(403, 'access denied to write the main config')
+
             logging.debug('setting main config...')
 
             old_main_config = config.get_main()
@@ -207,20 +338,6 @@ class ConfigHandler(BaseHandler):
             normal_username = main_config.get('@normal_username')
             normal_password = main_config.get('@normal_password')
             lang = main_config.get('@lang')
-
-            additional_configs = config.get_additional_structure(camera=False)[1]
-            reboot_config_names = [
-                ('@_' + c['name'])
-                for c in list(additional_configs.values())
-                if c.get('reboot')
-            ]
-            reboot = bool(
-                [
-                    k
-                    for k in reboot_config_names
-                    if old_main_config.get(k) != main_config.get(k)
-                ]
-            )
 
             config.set_main(main_config)
 
@@ -240,54 +357,17 @@ class ConfigHandler(BaseHandler):
                 reload = True
 
             if normal_username != old_normal_username or normal_password is not None:
-                logging.debug(
-                    'surveillance credentials changed, all camera configs must be updated'
-                )
+                logging.debug('surveillance credentials changed')
 
-                # reconfigure all local cameras to update the stream authentication options
-                for camera_id in config.get_camera_ids():
-                    local_config = config.get_camera(camera_id)
-                    if not utils.is_local_motion_camera(local_config):
-                        continue
-
-                    ui_config = config.motion_camera_dict_to_ui(local_config)
-                    local_config = config.motion_camera_ui_to_dict(
-                        ui_config, local_config
-                    )
-
-                    config.set_camera(camera_id, local_config)
-
-                    restart = True
-
-            if reboot and settings.ENABLE_REBOOT:
-                logging.debug('system settings changed, reboot needed')
-
-            else:
-                reboot = False
-
-            return {'reload': reload, 'reboot': reboot, 'restart': restart}
+            return {'reload': reload, 'restart': restart}
 
         reload = False  # indicates that browser should reload the page
-        reboot = [False]  # indicates that the server will reboot immediately
         restart = [
             False
         ]  # indicates that the local motion instance was modified and needs to be restarted
         error = [None]
 
         def finish():
-            if reboot[0]:
-                if settings.ENABLE_REBOOT:
-
-                    def call_reboot():
-                        PowerControl.reboot()
-
-                    io_loop = IOLoop.current()
-                    io_loop.add_timeout(datetime.timedelta(seconds=2), call_reboot)
-                    return self.finish({'reload': False, 'reboot': True, 'error': None})
-
-                else:
-                    reboot[0] = False
-
             if restart[0]:
                 logging.debug('motion needs to be restarted')
 
@@ -295,7 +375,7 @@ class ConfigHandler(BaseHandler):
 
                 if settings.SMB_SHARES:
                     logging.debug('updating SMB mounts')
-                    stop, start = smbctl.update_mounts()  # @UnusedVariable
+                    _stop, start = smbctl.update_mounts()
 
                     if start:
                         motionctl.start()
@@ -303,7 +383,7 @@ class ConfigHandler(BaseHandler):
                 else:
                     motionctl.start()
 
-            self.finish({'reload': reload, 'reboot': reboot[0], 'error': error[0]})
+            self.finish({'reload': reload, 'error': error[0]})
 
         if camera_id is not None:
             if camera_id == 0:  # multiple camera configs
@@ -313,7 +393,8 @@ class ConfigHandler(BaseHandler):
                 elif len(ui_config) == 0:
                     logging.warning('no configuration to set')
 
-                    return self.finish()
+                    self.finish()
+                    return
 
                 so_far = [0]
 
@@ -333,7 +414,6 @@ class ConfigHandler(BaseHandler):
                     if key == 'main':
                         result = set_main_config(cfg)
                         reload = result['reload'] or reload
-                        reboot[0] = result['reboot'] or reboot[0]
                         restart[0] = result['restart'] or restart[0]
                         check_finished(None, False)
 
@@ -352,25 +432,25 @@ class ConfigHandler(BaseHandler):
         else:  # main config
             result = set_main_config(ui_config)
             reload = result['reload']
-            reboot[0] = result['reboot']
             restart[0] = result['restart']
 
-    def _handle_list_cameras_response(self, resp: utils.GetCamerasResponse):
-        if resp.error:
-            return self.finish_json_with_error(resp.error)
-        else:
-            return self.finish_json({'cameras': resp.cameras})
+        return
 
-    def finish_json_with_error(self, error_msg: str):
-        return self.finish_json({'error': error_msg})
+    def _handle_list_cameras_response(self, resp: utils.GetCamerasResponse) -> None:
+        if resp.error:
+            self.finish_json_with_error(resp.error)
+            return
+        self.finish_json({'cameras': resp.cameras})
+
+    def finish_json_with_error(self, error_msg: str) -> None:
+        self.finish_json({'error': error_msg})
 
     def check_finished(self, cameras: list, length: list) -> bool:
         if len(cameras) == length[0]:
             cameras.sort(key=lambda c: c['id'])
             self.finish_json({'cameras': cameras})
             return True
-        else:
-            return False
+        return False
 
     def _handle_get_config_response(
         self,
@@ -379,76 +459,112 @@ class ConfigHandler(BaseHandler):
         resp: utils.GetConfigResponse,
         cameras: list,
         length: list,
-    ) -> None:
+    ) -> bool:
+        # admin_only is a local-only flag and is never synced from the remote
+        local_config.setdefault('@admin_only', False)
+        admin_only = bool(local_config.get('@admin_only', False))
+
+        # do not add this camera to the list if admin-only, but reduce the async counter so listing can finish
+        if admin_only and self.current_user not in ['admin', 'peer']:
+            length[0] -= 1
+            return self.check_finished(cameras, length)
+
         if resp.error:
-            cameras.append(
-                {
-                    'id': camera_id,
-                    'name': '&lt;' + remote.pretty_camera_url(local_config) + '&gt;',
-                    'enabled': False,
-                    'streaming_framerate': 1,
-                    'framerate': 1,
-                }
-            )
+            msg = f'Failed to get remote camera configuration for {remote.pretty_camera_url(local_config)}: {resp.error}.'
+            entry = {
+                'id': camera_id,
+                'name': f'Camera {camera_id} - Connection failed',
+                'enabled': False,
+                'connection_failed': True,
+                'connection_error': msg,
+                'connection_url': remote.pretty_camera_url(local_config, camera=False),
+                'streaming_framerate': 1,
+                'framerate': 1,
+            }
+            if self.current_user in ['admin', 'peer']:
+                entry['remote_verify'] = local_config.get('@remote_verify', True)
+            cameras.append(entry)
 
         else:
             resp.remote_ui_config['id'] = camera_id
 
-            if not resp.remote_ui_config['enabled'] and local_config['@enabled']:
+            if not resp.remote_ui_config.get('enabled') and local_config['@enabled']:
                 # if a remote camera is disabled, make sure it's disabled locally as well
                 local_config['@enabled'] = False
                 config.set_camera(camera_id, local_config)
 
-            elif resp.remote_ui_config['enabled'] and not local_config['@enabled']:
+            elif resp.remote_ui_config.get('enabled') and not local_config['@enabled']:
                 # if a remote camera is locally disabled, make sure the remote config says the same thing
                 resp.remote_ui_config['enabled'] = False
 
             for key, value in list(local_config.items()):
+                if key == '@remote_secret':
+                    continue
                 resp.remote_ui_config[key.replace('@', '')] = value
 
-            cameras.append(resp.remote_ui_config)
+            cameras.append(self._sanitize_camera_on_usertype(resp.remote_ui_config))
 
         return self.check_finished(cameras, length)
 
     @BaseHandler.auth()
-    async def list(self):
+    @BaseHandler.peer_allowed()
+    async def list(self) -> None:
         logging.debug('listing cameras')
 
-        proto = self.get_argument('proto')
-        if proto == 'motioneye':  # remote listing
-            return self._handle_list_cameras_response(
-                await remote.list_cameras(self.get_all_arguments())
+        proto = self.get_argument('proto', None)
+        discovery_in_query = bool(proto and 'proto' in self.request.query_arguments)
+        if discovery_in_query:
+            # discovery connects to the given address, so a link must not start it
+            self.refuse_navigation()
+            logging.warning(
+                'camera discovery via query string is not recommended because it may expose credentials; '
+                'use POST body instead'
             )
 
-        elif proto == 'netcam':
+        if proto and self.current_user != 'admin':
+            self.set_status(403)
+            self.finish_json({'error': 'unauthorized'})
+            return
+
+        if proto == 'motioneye':  # remote listing
+            self._handle_list_cameras_response(
+                await remote.list_cameras(self.get_all_arguments())
+            )
+            return
+
+        if proto == 'netcam':
             scheme = self.get_argument('scheme', 'http')
 
             if scheme in ['http', 'https', 'mjpeg']:
                 resp = await test_mjpeg_url(
                     self.get_all_arguments(), auth_modes=['basic'], allow_jpeg=True
                 )
-                return self._handle_list_cameras_response(resp)
+                self._handle_list_cameras_response(resp)
+                return
 
-            elif scheme == 'rtsp':
+            if scheme == 'rtsp':
                 resp = await test_rtsp_url(self.get_all_arguments())
-                return self._handle_list_cameras_response(resp)
+                self._handle_list_cameras_response(resp)
+                return
 
-            elif scheme == 'rtmp':
+            if scheme == 'rtmp':
                 resp = test_rtmp_url(self.get_all_arguments())
-                return self._handle_list_cameras_response(resp)
+                self._handle_list_cameras_response(resp)
+                return
 
-            else:
-                return self.finish_json_with_error(f'protocol {scheme} not supported')
+            self.finish_json_with_error(f'protocol {scheme} not supported')
+            return
 
-        elif proto == 'mjpeg':
+        if proto == 'mjpeg':
             resp = await test_mjpeg_url(
                 self.get_all_arguments(),
                 auth_modes=['basic', 'digest'],
                 allow_jpeg=False,
             )
-            return self._handle_list_cameras_response(resp)
+            self._handle_list_cameras_response(resp)
+            return
 
-        elif proto == 'v4l2':
+        if proto == 'v4l2':
             configured_devices = set()
             for camera_id in config.get_camera_ids():
                 data = config.get_camera(camera_id)
@@ -461,9 +577,10 @@ class ConfigHandler(BaseHandler):
                 if (d[0] not in configured_devices) and (d[1] not in configured_devices)
             ]
 
-            return self.finish_json({'cameras': cameras})
+            self.finish_json({'cameras': cameras})
+            return
 
-        elif proto == 'mmal':
+        if proto == 'mmal':
             configured_devices = set()
             for camera_id in config.get_camera_ids():
                 data = config.get_camera(camera_id)
@@ -476,75 +593,93 @@ class ConfigHandler(BaseHandler):
                 if (d[0] not in configured_devices)
             ]
 
-            return self.finish_json({'cameras': cameras})
+            self.finish_json({'cameras': cameras})
+            return
 
-        else:  # assuming local motionEye camera listing
-            cameras = []
-            camera_ids = config.get_camera_ids()
-            if not config.get_main().get('@enabled'):
-                camera_ids = []
+        # assuming local motionEye camera listing
+        cameras = []
+        camera_ids = config.get_camera_ids()
+        if not config.get_main().get('@enabled'):
+            camera_ids = []
 
-            length = [len(camera_ids)]
+        length = [len(camera_ids)]
+        remote_cameras = []
 
-            for camera_id in camera_ids:
-                local_config = config.get_camera(camera_id)
-                if local_config is None:
-                    continue
+        for camera_id in camera_ids:
+            local_config = config.get_camera(camera_id)
+            if local_config is None:
+                continue
+            # hide admin-only cameras from non-admin users (local cameras only; remote handled after sync)
+            if (
+                local_config.get('@admin_only')
+                and self.current_user not in ['admin', 'peer']
+                and not utils.is_remote_camera(local_config)
+            ):
+                continue
 
-                if utils.is_local_motion_camera(local_config):
-                    ui_config = config.motion_camera_dict_to_ui(local_config)
-                    cameras.append(ui_config)
-                    if self.check_finished(cameras, length):
-                        return
+            if utils.is_local_motion_camera(local_config):
+                ui_config = config.motion_camera_dict_to_ui(local_config)
+                cameras.append(self._sanitize_camera_on_usertype(ui_config))
+                if self.check_finished(cameras, length):
+                    return
 
-                elif utils.is_remote_camera(local_config):
-                    if (
-                        local_config.get('@enabled')
-                        or self.get_argument('force', None) == 'true'
-                    ):
-                        resp = await remote.get_config(local_config)
-                        if self._handle_get_config_response(
-                            camera_id, local_config, resp, cameras, length
-                        ):
-                            return
+            elif utils.is_remote_camera(local_config):
+                remote_cameras.append((camera_id, local_config))
 
-                    else:  # don't try to reach the remote of the camera is disabled
-                        if self._handle_get_config_response(
-                            camera_id,
-                            local_config,
-                            utils.GetConfigResponse(None, error=True),
-                            cameras,
-                            length,
-                        ):
-                            return
+            else:  # assuming simple mjpeg camera
+                ui_config = config.simple_mjpeg_camera_dict_to_ui(local_config)
+                cameras.append(self._sanitize_camera_on_usertype(ui_config))
+                if self.check_finished(cameras, length):
+                    return
 
-                else:  # assuming simple mjpeg camera
-                    ui_config = config.simple_mjpeg_camera_dict_to_ui(local_config)
-                    cameras.append(ui_config)
-                    if self.check_finished(cameras, length):
-                        return
+        for (camera_id, local_config), config_resp in zip(
+            remote_cameras,
+            await asyncio.gather(
+                *(self._get_remote_config(c) for _, c in remote_cameras)
+            ),
+        ):
+            if self._handle_get_config_response(
+                camera_id, local_config, config_resp, cameras, length
+            ):
+                return
 
-            return self.finish_json({'cameras': cameras})
+        cameras.sort(key=lambda c: c['id'])
+        self.finish_json({'cameras': cameras})
+
+    async def _get_remote_config(self, local_config) -> utils.GetConfigResponse:
+        if local_config.get('@enabled') or self.get_argument('force', None) == 'true':
+            return await remote.get_config(local_config)
+
+        # don't try to reach the remote if the camera is disabled
+        return utils.GetConfigResponse(None, error=True)
 
     @BaseHandler.auth(admin=True)
-    async def add_camera(self):
+    async def add_camera(self) -> None:
         logging.debug('adding new camera')
 
         try:
             device_details = json.loads(self.request.body)
 
         except Exception as e:
-            logging.error(f'could not decode json: {str(e)}')
+            logging.error(f'could not decode json: {e}')
 
             raise
 
-        camera_config = config.add_camera(device_details)
+        try:
+            camera_config = config.add_camera(device_details)
+
+        except ValueError as e:
+            self.finish_json_with_error(str(e))
+            return
+
+        # the cameras are read anew from here, and an id may now be another camera's
+        mediafiles.forget_cameras()
 
         if utils.is_local_motion_camera(camera_config):
             motionctl.stop()
 
             if settings.SMB_SHARES:
-                stop, start = smbctl.update_mounts()  # @UnusedVariable
+                _stop, start = smbctl.update_mounts()
 
                 if start:
                     motionctl.start()
@@ -554,84 +689,97 @@ class ConfigHandler(BaseHandler):
 
             ui_config = config.motion_camera_dict_to_ui(camera_config)
 
-            return self.finish_json(ui_config)
+            self.finish_json(ui_config)
+            return
 
-        elif utils.is_remote_camera(camera_config):
+        if utils.is_remote_camera(camera_config):
             resp = await remote.get_config(camera_config)
             if resp.error:
-                return self.finish_json_with_error(resp.error)
+                self.finish_json_with_error(resp.error)
+                return
 
             for key, value in list(camera_config.items()):
+                if key == '@remote_secret':
+                    continue
                 resp.remote_ui_config[key.replace('@', '')] = value
 
-            return self.finish_json(resp.remote_ui_config)
+            self.finish_json(resp.remote_ui_config)
+            return
 
-        else:  # assuming simple mjpeg camera
-            ui_config = config.simple_mjpeg_camera_dict_to_ui(camera_config)
+        # assuming simple mjpeg camera
+        ui_config = config.simple_mjpeg_camera_dict_to_ui(camera_config)
 
-            return self.finish_json(ui_config)
+        self.finish_json(ui_config)
 
     @BaseHandler.auth(admin=True)
-    def rem_camera(self, camera_id):
+    def rem_camera(self, camera_id) -> None:
         logging.debug(f'removing camera {camera_id}')
 
         local = utils.is_local_motion_camera(config.get_camera(camera_id))
         config.rem_camera(camera_id)
+        mediafiles.forget_cameras()  # as when a camera is added
 
         if local:
             motionctl.stop()
             motionctl.start()
 
-        return self.finish_json()
+        self.finish_json()
 
     @BaseHandler.auth(admin=True)
-    def backup(self):
+    def backup(self) -> None:
         content = config.backup()
 
         if not content:
-            raise Exception('failed to create backup file')
+            raise RuntimeError('failed to create backup file')
 
         filename = 'motioneye-config.tar.gz'
         self.set_header('Content-Type', 'application/x-compressed')
         self.set_header('Content-Disposition', 'attachment; filename=' + filename + ';')
 
-        return self.finish(content)
+        self.finish(content)
 
     @BaseHandler.auth(admin=True)
-    def restore(self):
+    def restore(self) -> None:
         try:
             content = self.request.files['files'][0]['body']
 
         except KeyError:
             raise HTTPError(400, 'file attachment required')
 
+        # the restored cameras may reuse ids, even when the restore fails halfway
+        mediafiles.forget_cameras()
         result = config.restore(content)
-        if result:
-            return self.finish_json({'ok': True, 'reboot': result['reboot']})
+        if result and not result['reboot']:  # a reboot converts them at startup
+            migration.migrate_cameras()
 
-        else:
-            return self.finish_json({'ok': False})
+        if result:
+            self.finish_json({'ok': True, 'reboot': result['reboot']})
+            return
+
+        self.finish_json({'ok': False})
 
     @classmethod
-    def _on_test_result(cls, result):
+    def _on_test_result(cls, result) -> None:
         upload_service_test_info = getattr(cls, '_upload_service_test_info', None)
         cls._upload_service_test_info = None
 
         if not upload_service_test_info:
-            return logging.warning('no pending upload service test request')
+            logging.warning('no pending upload service test request')
+            return
 
-        (request_handler, service_name) = upload_service_test_info
+        request_handler, service_name = upload_service_test_info
 
         if result is True:
             logging.info(f'accessing {service_name} succeeded.result {result}')
-            return request_handler.finish_json()
+            request_handler.finish_json()
+            return
 
-        else:
-            logging.warning(f'accessing {service_name} failed: {result}')
-            return request_handler.finish_json({'error': result})
+        logging.warning(f'accessing {service_name} failed: {result}')
+        request_handler.finish_json({'error': result})
 
     @BaseHandler.auth(admin=True)
-    async def test(self, camera_id):
+    @BaseHandler.peer_allowed()
+    async def test(self, camera_id) -> None:
         what = self.get_argument('what')
         data = self.get_all_arguments()
         camera_config = config.get_camera(camera_id)
@@ -647,13 +795,14 @@ class ConfigHandler(BaseHandler):
                 logging.debug(f'test access {service_name} result {result}')
                 if result is True:
                     logging.info(f'accessing {service_name} succeeded.result {result}')
-                    return self.finish_json()
-                else:
-                    logging.warning(f'accessing {service_name} failed: {result}')
-                    return self.finish_json({'error': result})
+                    self.finish_json()
+                    return
+                logging.warning(f'accessing {service_name} failed: {result}')
+                self.finish_json({'error': result})
+                return
 
-            elif what == 'email':
-                import smtplib
+            if what == 'email':
+                from smtplib import SMTPResponseException
 
                 from motioneye import sendmail
 
@@ -662,63 +811,74 @@ class ConfigHandler(BaseHandler):
                 try:
                     subject = sendmail.subjects['motion_start']
                     message = sendmail.messages['motion_start']
+                    now = datetime.now().astimezone()
                     format_dict = {
                         'camera': camera_config['camera_name'],
-                        'hostname': socket.gethostname(),
-                        'moment': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        'hostname': gethostname(),
+                        'moment': now.strftime('%Y-%m-%d %H:%M:%S'),
+                        'timezone': now.tzname() or 'local time',
                     }
-                    if settings.LOCAL_TIME_FILE:
-                        format_dict['timezone'] = tzctl.get_time_zone()
-
-                    else:
-                        format_dict['timezone'] = 'local time'
 
                     message = message % format_dict
                     subject = subject % format_dict
 
                     old_timeout = settings.SMTP_TIMEOUT
                     settings.SMTP_TIMEOUT = 10
-                    sendmail.send_mail(
-                        data['smtp_server'],
-                        int(data['smtp_port']),
-                        data['smtp_account'],
-                        data['smtp_password'],
-                        data['smtp_tls'],
-                        data['from'],
-                        data['addresses'].split(','),
-                        subject=subject,
-                        message=message,
-                        files=[],
-                    )
+                    try:
+                        sendmail.send_mail(
+                            data['smtp_server'],
+                            int(data['smtp_port']),
+                            data['smtp_account'],
+                            data['smtp_password'],
+                            data['smtp_tls'],
+                            data['from'],
+                            data['addresses'].split(','),
+                            subject=subject,
+                            message=message,
+                            files=[],
+                            verify=utils.verify_setting(data.get('smtp_verify')),
+                        )
 
-                    settings.SMTP_TIMEOUT = old_timeout
+                    finally:
+                        settings.SMTP_TIMEOUT = old_timeout
+
                     logging.debug('notification email test succeeded')
-                    return self.finish_json()
+                    self.finish_json()
+                    return
 
                 except Exception as e:
-                    if isinstance(e, smtplib.SMTPResponseException):
+                    if isinstance(e, SMTPResponseException):
                         msg = e.smtp_error
+                        if isinstance(msg, bytes):
+                            msg = msg.decode(errors='replace')
 
                     else:
                         msg = str(e)
 
-                    msg_lower = msg.lower()
-                    if msg_lower.count('tls'):
+                    msg_lower: str = msg.lower()
+                    if isinstance(e, ssl.SSLCertVerificationError):
+                        reason = getattr(e, 'verify_message', e)
+                        msg = (
+                            f'certificate check failed ({reason}); turn off Verify '
+                            'certificate only for a server with a self-signed '
+                            'certificate that you trust'
+                        )
+
+                    elif 'tls' in msg_lower:
                         msg = 'TLS might be required'
 
-                    elif msg_lower.count('authentication'):
+                    elif 'authentication' in msg_lower:
                         msg = 'authentication error'
 
-                    elif msg_lower.count('name or service not known'):
+                    elif 'name or service not known' in msg_lower:
                         msg = 'check SMTP server name'
 
-                    elif msg_lower.count('connection refused'):
+                    elif 'connection refused' in msg_lower:
                         msg = 'check SMTP port'
 
-                    logging.error(
-                        'notification email test failed: %s' % msg, exc_info=True
-                    )
-                    return self.finish_json({'error': str(msg)})
+                    logging.error(f'notification email test failed: {msg}')
+                    self.finish_json({'error': msg})
+                    return
 
             elif what == 'telegram':
                 from motioneye import sendtelegram
@@ -728,7 +888,12 @@ class ConfigHandler(BaseHandler):
                 try:
                     message = 'This is a test of motionEye\'s telegram messaging'
                     sendtelegram.send_message(
-                        data['api'], int(data['chatid']), message=message, files=[]
+                        data['api'],
+                        str(data['chatid']).strip(),
+                        message=message,
+                        files=[],
+                        retry=False,
+                        thread_id=data.get('thread_id'),
                     )
 
                     self.finish_json()
@@ -736,13 +901,21 @@ class ConfigHandler(BaseHandler):
                     logging.debug('telegram notification test succeeded')
 
                 except Exception as e:
+                    logging.exception('telegram notification test failed')
                     msg = str(e)
+                    if (
+                        isinstance(e, sendtelegram.TelegramError)
+                        and e.topic_not_found
+                        and str(data.get('thread_id') or '').strip()
+                    ):
+                        msg += (
+                            '. Check the topic ID in this chat. If the topic was '
+                            'deleted, select another topic or leave the ID blank '
+                            'to send to General'
+                        )
+                    self.finish_json({'error': msg})
 
-                    msg_lower = msg.lower()
-                    logging.error(
-                        'telegram notification test failed: %s' % msg, exc_info=True
-                    )
-                    self.finish_json({'error': str(msg)})
+                return
 
             elif what == 'network_share':
                 logging.debug(
@@ -766,7 +939,8 @@ class ConfigHandler(BaseHandler):
                             data['server'], data['share']
                         )
                     )
-                    return self.finish_json()
+                    self.finish_json()
+                    return
 
                 except Exception as e:
                     logging.error(
@@ -774,33 +948,47 @@ class ConfigHandler(BaseHandler):
                             data['server'], data['share'], e
                         )
                     )
-                    return self.finish_json({'error': str(e)})
+                    self.finish_json({'error': str(e)})
+                    return
 
             else:
-                raise HTTPError(400, 'unknown test %s' % what)
+                raise HTTPError(400, f'unknown test {what}')
 
         elif utils.is_remote_camera(camera_config):
             resp = await remote.test(camera_config, data)
             if resp.result is True:
-                return self.finish_json()
-            else:
-                result = resp.result or resp.error
-                return self.finish_json_with_error(result)
+                self.finish_json()
+                return
+            result = resp.result or resp.error
+            self.finish_json_with_error(result)
 
         else:
             raise HTTPError(400, 'cannot test features on this type of camera')
 
     @BaseHandler.auth(admin=True)
-    def authorize(self, camera_id):
+    async def authorize(self, camera_id) -> None:
+        # a new link replaces the pending verifier, so a link must not create one
+        self.refuse_navigation()
+
         service_name = self.get_argument('service')
         if not service_name:
             raise HTTPError(400, 'service_name required')
 
-        url = uploadservices.get_authorize_url(service_name)
+        if camera_id not in config.get_camera_ids():
+            raise HTTPError(404, 'no such camera')
+
+        camera_config = config.get_camera(camera_id)
+        if utils.is_remote_camera(camera_config):
+            # the remote redeems the key, so it has to create the link with the code
+            # verifier it keeps
+            url = await remote.get_authorize_url(camera_config, service_name)
+
+        else:
+            url = uploadservices.get_authorize_url(service_name)
         if not url:
             raise HTTPError(
-                400, 'no authorization url for upload service %s' % service_name
+                400, f'no authorization url for upload service {service_name}'
             )
 
-        logging.debug('redirected to authorization url %s' % url)
-        self.redirect(url)
+        # motionEye's page opens the tab itself, and a hub passes the link on
+        self.finish_json({'url': url})

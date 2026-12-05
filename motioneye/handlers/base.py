@@ -14,16 +14,98 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+from __future__ import annotations
 
-import hashlib
 import json
 import logging
+from secrets import token_hex
+from time import time
 
-from tornado.web import HTTPError, RequestHandler
+from tornado.concurrent import Future
+from tornado.web import HTTPError, RequestHandler, StaticFileHandler
 
-from motioneye import config, prefs, settings, template, utils
+from motioneye import VERSION, config, template
+from motioneye.settings import NORMAL_SESSION_EXPIRY_HOURS
+from motioneye.utils.authstate import verify_hmac_signature
 
-__all__ = ('BaseHandler', 'NotFoundHandler', 'ManifestHandler')
+__all__ = ('BaseHandler', 'ManifestHandler', 'NotFoundHandler', 'StaticHandler')
+
+# Session expiry: 24 hours
+_SESSION_EXPIRY_SECONDS: int = 86400
+
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "img-src 'self' http: https:; object-src 'none'; base-uri 'none'"
+)
+
+# In-memory session store for browser session authentication
+# Format: session_id -> {'user': role, 'expires': timestamp}
+_session_store: dict = {}
+
+
+def session_expiry_seconds(user_type: str) -> int:
+    if user_type == 'normal':
+        return max(1, NORMAL_SESSION_EXPIRY_HOURS) * 3600
+    return _SESSION_EXPIRY_SECONDS
+
+
+def get_session_id(handler: RequestHandler):
+    """Return the session id from the signed "user" cookie.
+
+    Tornado rejects signed cookies older than 31 days by default, while the
+    surveillance user session can last longer, so the cookie is accepted as
+    long as the longest session lasts; the session store still checks the
+    lifetime of each user type.
+    """
+    max_age_days = (
+        max(session_expiry_seconds('admin'), session_expiry_seconds('normal')) / 86400
+    )
+    return handler.get_signed_cookie('user', max_age_days=max_age_days)
+
+
+def create_session(user_type):
+    """Create a secure session id with expiry."""
+    session_id = token_hex(32)
+    _session_store[session_id] = {
+        'user': user_type,
+        'expires': time() + session_expiry_seconds(user_type),
+    }
+    return session_id
+
+
+def validate_session(session_id):
+    """Validate a session id and return associated user type."""
+    entry = _session_store.get(session_id)
+    if not entry:
+        return None
+    if time() > entry['expires']:
+        del _session_store[session_id]
+        return None
+    return entry['user']
+
+
+def invalidate_session(session_id):
+    """Invalidate a specific session."""
+    _session_store.pop(session_id, None)
+
+
+def invalidate_user_sessions(user_type):
+    """Invalidate all sessions for a user type."""
+    to_delete = [sid for sid, v in _session_store.items() if v.get('user') == user_type]
+    for sid in to_delete:
+        del _session_store[sid]
+
+
+def _done() -> Future[None]:
+    # nothing left to send: done, as the Future of Tornado's finish() would be
+    done: Future[None] = Future()
+    done.set_result(None)
+    return done
+
+
+# asks search engines to index and follow nothing that motionEye answers, errors
+# included (#1244); unlike a robots.txt, this also takes indexed pages out
+_ROBOTS_TAG = 'noindex, nofollow'
 
 
 class BaseHandler(RequestHandler):
@@ -51,11 +133,17 @@ class BaseHandler(RequestHandler):
 
     def get_json(self):
         if not hasattr(self, '_json'):
-            self._json = None
-            if self.request.headers.get('Content-Type', '').startswith(
-                'application/json'
-            ):
-                self._json = json.loads(self.request.body)
+            data = None
+            # a request without a body has no JSON, whatever its Content-Type
+            if self.request.body and self.request.headers.get(
+                'Content-Type', ''
+            ).startswith('application/json'):
+                try:
+                    data = json.loads(self.request.body)
+                except ValueError:
+                    raise HTTPError(400, 'invalid json body') from None
+
+            self._json = data
 
         return self._json
 
@@ -73,110 +161,96 @@ class BaseHandler(RequestHandler):
 
         return argument
 
-    def finish(self, chunk=None):
+    def set_default_headers(self) -> None:
+        self.set_header('X-Content-Type-Options', 'nosniff')
+        self.set_header('X-Robots-Tag', _ROBOTS_TAG)
+
+    def finish(self, chunk: str | bytes | dict | None = None) -> Future[None]:
         if not self._finished:
-            import motioneye
-
-            self.set_header('Server', f'motionEye/{motioneye.VERSION}')
-
             return super().finish(chunk=chunk)
-        else:
-            logging.debug('Already finished')
+
+        logging.debug('Already finished')
+        return _done()
 
     def render(self, template_name, content_type='text/html', **context):
-        import motioneye
-
         self.set_header('Content-Type', content_type)
+        self.set_header('Content-Security-Policy', _CSP)
 
-        context.setdefault('version', motioneye.VERSION)
+        context.setdefault('version', VERSION)
 
         content = template.render(template_name, **context)
         self.finish(content)
 
-    def finish_json(self, data=None):
+    def refuse_navigation(self) -> None:
+        # the session cookie is SameSite=Lax, so it comes along when another site
+        # links here: such a navigation asks for text/html, motionEye's own requests
+        # do not, and a hub's neither; to HTTPS and localhost, browsers also
+        # say so in Sec-Fetch-*
+        headers = self.request.headers
+        site = headers.get('Sec-Fetch-Site')
+        if (
+            headers.get('Sec-Fetch-Mode') == 'navigate'
+            or (site is not None and site != 'same-origin')
+            or 'text/html' in headers.get('Accept', '')
+        ):
+            raise HTTPError(403, 'this cannot be started by opening a link')
+
+    def finish_json(self, data=None) -> None:
         if data is None:
             data = {}
         self.set_header('Content-Type', 'application/json')
-        return self.finish(json.dumps(data))
+        self.finish(json.dumps(data))
 
     def get_current_user(self):
-        main_config = config.get_main()
+        # Check for session-based authentication (via secure cookie)
+        session_id = get_session_id(self)
+        if session_id:
+            try:
+                session_id = (
+                    session_id.decode() if isinstance(session_id, bytes) else session_id
+                )
+            except Exception:
+                session_id = None
 
-        username = self.get_argument('_username', None)
-        signature = self.get_argument('_signature', None)
-        login = self.get_argument('_login', None) == 'true'
+            if session_id:
+                session_user = validate_session(session_id)
+                if session_user in ['admin', 'normal']:
+                    return session_user
 
-        admin_username = main_config.get('@admin_username')
-        normal_username = main_config.get('@normal_username')
+        # Check for HMAC-based authentication (for remote requests)
+        hmac_signature = self.request.headers.get('X-HMAC-Signature')
+        timestamp = self.request.headers.get('X-Timestamp')
+        nonce = self.request.headers.get('X-Nonce')
 
-        admin_password = main_config.get('@admin_password')
-        normal_password = main_config.get('@normal_password')
+        if hmac_signature and timestamp and nonce:
+            try:
+                timestamp_int = int(timestamp)
+                # Check timestamp is within 10 minutes
+                if abs(time() - timestamp_int) > 600:  # 10 minutes
+                    return None
 
-        admin_hash = hashlib.sha1(
-            main_config['@admin_password'].encode('utf-8')
-        ).hexdigest()
-        normal_hash = hashlib.sha1(
-            main_config['@normal_password'].encode('utf-8')
-        ).hexdigest()
+                main_config = config.get_main()
+                client_secret = main_config.get('@client_secret')
+                if not client_secret:
+                    return None
 
-        if settings.HTTP_BASIC_AUTH and 'Authorization' in self.request.headers:
-            up = utils.parse_basic_header(self.request.headers['Authorization'])
-            if up:
-                if up['username'] == admin_username and admin_password in (
-                    up['password'],
-                    hashlib.sha1(up['password'].encode('utf-8')).hexdigest(),
+                # Reconstruct the request for signature verification
+                method = self.request.method
+                uri = self.request.uri
+                body = self.request.body if self.request.body else None
+
+                if verify_hmac_signature(
+                    client_secret, method, uri, timestamp, nonce, hmac_signature, body
                 ):
-                    return 'admin'
+                    # HMAC auth is stateless - return 'peer' user type with no session
+                    return 'peer'
 
-                if up['username'] == normal_username and normal_password in (
-                    up['password'],
-                    hashlib.sha1(up['password'].encode('utf-8')).hexdigest(),
-                ):
-                    return 'normal'
-
-        if username == admin_username and (
-            signature
-            == utils.compute_signature(
-                self.request.method, self.request.uri, self.request.body, admin_password
-            )
-            or signature
-            == utils.compute_signature(
-                self.request.method, self.request.uri, self.request.body, admin_hash
-            )
-        ):
-            return 'admin'
-
-        # no authentication required for normal user
-        if not username and not normal_password:
-            return 'normal'
-
-        if username == normal_username and (
-            signature
-            == utils.compute_signature(
-                self.request.method,
-                self.request.uri,
-                self.request.body,
-                normal_password,
-            )
-            or signature
-            == utils.compute_signature(
-                self.request.method, self.request.uri, self.request.body, normal_hash
-            )
-        ):
-            return 'normal'
-
-        if username and username != '_' and login:
-            logging.error(f'authentication failed for user {username}')
+            except (ValueError, TypeError):
+                return None
 
         return None
 
-    def get_pref(self, key):
-        return prefs.get(self.current_user or 'anonymous', key)
-
-    def set_pref(self, key, value):
-        return prefs.set(self.current_user or 'anonymous', key, value)
-
-    def _handle_request_exception(self, exception):
+    def _handle_request_exception(self, exception) -> None:
         try:
             if isinstance(exception, HTTPError):
                 logging.error(str(exception))
@@ -190,12 +264,20 @@ class BaseHandler(RequestHandler):
                 )
 
             else:
-                logging.error(str(exception), exc_info=True)
+                logging.exception(str(exception))
                 self.set_status(500)
                 self.finish_json({'error': 'internal server error'})
 
         except RuntimeError:
             pass  # nevermind
+
+    @staticmethod
+    def peer_allowed():
+        def decorator(func):
+            func._peer_allowed = True
+            return func
+
+        return decorator
 
     @staticmethod
     def auth(admin=False, prompt=True):
@@ -204,11 +286,22 @@ class BaseHandler(RequestHandler):
                 _admin = self.get_argument('_admin', None) == 'true'
 
                 user = self.current_user
+
+                if user == 'peer':
+                    if not getattr(func, '_peer_allowed', False):
+                        self.set_header('Content-Type', 'application/json')
+                        self.set_status(403)
+                        self.finish_json({'error': 'unauthorized'})
+                        # handlers await the methods they call
+                        return _done()
+                    return func(self, *args, **kwargs)
+
                 if (user is None) or (user != 'admin' and (admin or _admin)):
                     self.set_header('Content-Type', 'application/json')
                     self.set_status(403)
 
-                    return self.finish_json({'error': 'unauthorized', 'prompt': prompt})
+                    self.finish_json({'error': 'unauthorized', 'prompt': prompt})
+                    return _done()
 
                 return func(self, *args, **kwargs)
 
@@ -227,14 +320,20 @@ class BaseHandler(RequestHandler):
 
 
 class NotFoundHandler(BaseHandler):
-    def get(self, *args, **kwargs):
+    def get(self, *args, **kwargs) -> None:
         raise HTTPError(404, 'not found')
 
     post = head = get
 
 
+class StaticHandler(StaticFileHandler):
+    # the files under /static/, which Tornado serves without BaseHandler
+    def set_default_headers(self) -> None:
+        self.set_header('X-Robots-Tag', _ROBOTS_TAG)
+
+
 class ManifestHandler(BaseHandler):
-    def get(self):
+    def get(self) -> None:
         self.set_header('Content-Type', 'application/manifest+json')
         self.set_header('Cache-Control', 'max-age=2592000')  # 30 days
         self.render('manifest.json')

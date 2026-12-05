@@ -14,11 +14,15 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+from __future__ import annotations
 
 import datetime
-from typing import Union
+from typing import TYPE_CHECKING
 
-__all__ = ('pretty_date_time', 'pretty_date', 'pretty_duration', 'pretty_time')
+if TYPE_CHECKING:
+    from gettext import gettext as _  # noqa: TC004
+
+__all__ = ('pretty_date', 'pretty_date_time', 'pretty_duration', 'pretty_time')
 
 
 def pretty_date_time(date_time, tzinfo=None, short=False):
@@ -44,7 +48,9 @@ def pretty_date_time(date_time, tzinfo=None, short=False):
         )
 
     if tzinfo:
-        offset = tzinfo.utcoffset(datetime.datetime.utcnow()).seconds
+        offset = tzinfo.utcoffset(
+            datetime.datetime.now(tz=datetime.timezone.utc)
+        ).seconds
         tz = 'GMT'
         if offset >= 0:
             tz += '+'
@@ -53,14 +59,14 @@ def pretty_date_time(date_time, tzinfo=None, short=False):
             tz += '-'
             offset = -offset
 
-        tz += '%.2d' % (offset // 3600) + ':%.2d' % ((offset % 3600) // 60)
+        tz += f'{offset // 3600:02d}:{(offset % 3600) // 60:02d}'
 
         text += ' (' + tz + ')'
 
     return text
 
 
-def pretty_date(d: Union[datetime.date, int]) -> str:
+def pretty_date(d: datetime.date | int) -> str:
     if d is None:
         return '(' + _('neniam') + ')'
 
@@ -72,7 +78,7 @@ def pretty_date(d: Union[datetime.date, int]) -> str:
     )
 
 
-def pretty_time(t: Union[datetime.time, datetime.timedelta]) -> str:
+def pretty_time(t: datetime.time | datetime.timedelta) -> str:
     if t is None:
         return ''
 

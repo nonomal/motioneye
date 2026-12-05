@@ -15,8 +15,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import datetime
-
 from tornado.ioloop import IOLoop
 
 from motioneye.controls.powerctl import PowerControl
@@ -27,17 +25,15 @@ __all__ = ('PowerHandler',)
 
 class PowerHandler(BaseHandler):
     @BaseHandler.auth(admin=True)
-    def post(self, op):
+    def post(self, op) -> None:
         if op == 'shutdown':
             self.shut_down()
 
         elif op == 'reboot':
             self.reboot()
 
-    def shut_down(self):
-        io_loop = IOLoop.current()
-        io_loop.add_timeout(datetime.timedelta(seconds=2), PowerControl.shut_down)
+    def shut_down(self) -> None:
+        IOLoop.current().call_later(2, PowerControl.shut_down)
 
-    def reboot(self):
-        io_loop = IOLoop.current()
-        io_loop.add_timeout(datetime.timedelta(seconds=2), PowerControl.reboot)
+    def reboot(self) -> None:
+        IOLoop.current().call_later(2, PowerControl.reboot)

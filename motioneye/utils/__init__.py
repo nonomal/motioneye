@@ -14,34 +14,36 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+from __future__ import annotations
 
 import base64
 import hashlib
 import logging
 import os
 import re
+import ssl
 import subprocess
-import sys
 import time
-import typing
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import namedtuple
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from http.client import HTTPResponse
+from typing import Any, cast
+from urllib.parse import urlsplit
+from urllib.request import Request, parse_http_list
+from urllib.request import urlopen as _urlopen
 
 from PIL import Image, ImageDraw
 from tornado.concurrent import Future
+from tornado.httputil import parse_cookie
 from tornado.ioloop import IOLoop
+from tornado.web import HTTPError
 
 from motioneye import settings
 
-_SIGNATURE_REGEX = re.compile(r'[^a-zA-Z0-9/?_.=&{}\[\]":, -]')
 _SPECIAL_COOKIE_NAMES = {'expires', 'domain', 'path', 'secure', 'httponly'}
 
 MASK_WIDTH = 32
-
-DEV_NULL = open('/dev/null', 'w')
 
 COMMON_RESOLUTIONS = [
     (320, 200),
@@ -73,37 +75,38 @@ GetMotionDetectionResult = namedtuple('GetMotionDetectionResult', ('enabled', 'e
 @dataclass
 class GetCurrentPictureResponse:
     motion_detected: bool = False
-    capture_fps: typing.Any = None
-    monitor_info: typing.Any = None
-    picture: typing.Any = None
-    error: typing.Any = None
+    motion_detection: bool | None = None
+    capture_fps: Any = None
+    monitor_info: Any = None
+    picture: Any = None
+    error: Any = None
 
 
 @dataclass
 class ListMediaResponse:
-    media_list: list = None
-    error: str = None
+    media_list: list | None = None
+    error: str | None = None
 
 
 @dataclass
 class CommonExternalResponse:
-    result: typing.Any = None
-    error: typing.Any = None
+    result: Any = None
+    error: Any = None
 
 
-def cast_future(obj: typing.Awaitable[typing.Any]) -> Future:
-    return typing.cast(Future, obj)
+def cast_future(obj: Awaitable[Any]) -> Future:
+    return cast(Future, obj)
 
 
 def spawn_callback_timeout_wrapper(
-    callback: typing.Callable, *args: typing.Any, **kwargs: typing.Any
+    callback: Callable, *args: Any, **kwargs: Any
 ) -> None:
     IOLoop.current().spawn_callback(callback, *args, **kwargs)
 
 
 def pretty_size(size):
     if size < 1024:  # less than 1kB
-        size, unit = size, 'B'
+        unit = 'B'
 
     elif size < 1024 * 1024:  # less than 1MB
         size, unit = size / 1024.0, 'kB'
@@ -117,14 +120,29 @@ def pretty_size(size):
     return f'{size:.1f} {unit}'
 
 
+class RemoteError(Exception):
+    pass
+
+
+def pretty_error_message(msg) -> str:
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', str(msg))[:200].strip()
+
+
 def pretty_http_error(response):
-    if response.code == 401 or response.error == 'Authentication Error':
+    if response.code == 401:
         return 'authentication failed'
 
-    if not response.error:
+    if response.error is None:
         return 'ok'
 
+    if isinstance(response.error, RemoteError):
+        return pretty_error_message(str(response.error))
+
     msg = str(response.error)
+
+    if msg == 'Authentication Error':
+        return 'authentication failed'
+
     if msg.startswith('HTTP '):
         msg = msg.split(':', 1)[-1].strip()
 
@@ -134,7 +152,7 @@ def pretty_http_error(response):
     if 'timeout' in msg.lower() or 'timed out' in msg.lower():
         msg = 'request timed out'
 
-    return msg
+    return pretty_error_message(msg)
 
 
 def make_str(s):
@@ -144,11 +162,11 @@ def make_str(s):
     try:
         return str(s)
 
-    except:
+    except Exception:
         try:
             return str(s, encoding='utf8').encode('utf8')
 
-        except:
+        except Exception:
             return str(s).encode('utf8')
 
 
@@ -156,8 +174,11 @@ def split_semicolon(s):
     parts = s.split(';')
     merged_parts = []
     for p in parts:
-        if merged_parts and merged_parts[-1][-1] == '\\':
+        if merged_parts and merged_parts[-1].endswith('\\'):  # also for empty parts
             merged_parts[-1] = merged_parts[-1][:-1] + ';' + p
+
+        elif merged_parts and not p:  # keep ;; as in case ... esac
+            merged_parts[-1] += ';'
 
         else:
             merged_parts.append(p)
@@ -169,13 +190,13 @@ def split_semicolon(s):
 
 
 def get_disk_usage(path):
-    logging.debug(f'getting disk usage for path {path}...')
+    logging.debug(f'getting disk usage for path {path} ...')
 
     try:
         result = os.statvfs(path)
 
     except OSError as e:
-        logging.error(f'failed to execute statvfs: {str(e)}')
+        logging.error(f'failed to execute statvfs: {e}')
 
         return None
 
@@ -225,85 +246,63 @@ def is_simple_mjpeg_camera(config):
     return bool(config.get('@proto') == 'mjpeg')
 
 
-def compute_signature(method, path, body: bytes, key):
-    parts = list(urllib.parse.urlsplit(path))
-    query = [
-        q
-        for q in urllib.parse.parse_qsl(parts[3], keep_blank_values=True)
-        if (q[0] != '_signature')
-    ]
-    query.sort(key=lambda q: q[0])
-    # "safe" characters here are set to match the encodeURIComponent JavaScript counterpart
-    query = [(n, urllib.parse.quote(v, safe="!'()*~")) for (n, v) in query]
-    query = '&'.join([(q[0] + '=' + q[1]) for q in query])
-    parts[0] = parts[1] = ''
-    parts[3] = query
-    path = urllib.parse.urlunsplit(parts)
-    path = _SIGNATURE_REGEX.sub('-', path)
-    key = _SIGNATURE_REGEX.sub('-', key)
-
-    try:
-        body_str = body.decode('utf-8')
-    except:
-        body_str = None
-
-    if body_str and body_str.startswith('---'):
-        body_str = None  # file attachment
-
-    body_str = body_str and _SIGNATURE_REGEX.sub('-', body_str)
-
-    return (
-        hashlib.sha1(
-            ('{}:{}:{}:{}'.format(method, path, body_str or '', key)).encode('utf-8')
-        )
-        .hexdigest()
-        .lower()
-    )
-
-
-def parse_cookies(cookies_headers):
-    parsed = {}
+def parse_cookies(cookies_headers: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
 
     for cookie in cookies_headers:
-        cookie = cookie.split(';')
-        for c in cookie:
-            (name, value) = c.split('=', 1)
-            name = name.strip()
-            value = value.strip()
-
+        for name, value in parse_cookie(cookie).items():
             if name.lower() in _SPECIAL_COOKIE_NAMES:
                 continue
-
             parsed[name] = value
 
     return parsed
 
 
-def build_basic_header(username, password):
-    return 'Basic %s' % base64.b64encode(f'{username}:{password}'.encode()).decode()
+def build_basic_header(username: str, password: str) -> str:
+    return f'Basic {base64.b64encode(f"{username}:{password}".encode()).decode()}'
 
 
-def parse_basic_header(header):
-    parts = header.split(' ', 1)
-    if len(parts) < 2:
-        return None
+def parse_digest_challenge(challenges: list[str]) -> dict | None:
+    """The parameters of the first usable Digest challenge among
+    WWW-Authenticate header values, None if there is none."""
+    for header in challenges:
+        for scheme, params in _split_challenges(header):
+            if (
+                scheme == 'digest'
+                and 'realm' in params
+                and params.get('nonce', '') != ''
+            ):
+                return params
 
-    if parts[0].lower() != 'basic':
-        return None
+    return None
 
-    encoded = parts[1]
 
-    try:
-        decoded = base64.decodebytes(encoded)
+def _split_challenges(header: str) -> list[tuple[str, dict]]:
+    """The (scheme, parameters) of each challenge in a WWW-Authenticate header
+    value, which may hold several, e.g. `Basic realm="cam", Digest realm="cam",
+    nonce="n"`."""
+    found: list[tuple[str, dict]] = []
+    # quoted values may hold commas, e.g. qop="auth,auth-int"; an item whose first
+    # word is not a parameter is a scheme, which starts the next challenge
+    for item in parse_http_list(header):
+        head, _, rest = item.partition(' ')
+        if '=' not in head and not rest.lstrip().startswith('='):
+            found.append((head.lower(), {}))
+            item = rest.strip()
+            if not item:
+                continue
 
-    except:
-        return None
+        if not found:
+            break  # a parameter before any scheme: not a challenge
 
-    parts = decoded.split(':', 1)
-    if len(parts) < 2:
-        return None
+        key, _, value = item.partition('=')
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] == '"':
+            value = value[1:-1]
 
-    return {'username': parts[0], 'password': parts[1]}
+        found[-1][1][key.strip().lower()] = value
+
+    return found
 
 
 def build_digest_header(method, url, username, password, state):
@@ -321,32 +320,26 @@ def build_digest_header(method, url, username, password, state):
     else:
         _algorithm = algorithm.upper()
 
-    if _algorithm == 'MD5' or _algorithm == 'MD5-SESS':
-
-        def md5_utf8(x):
-            if isinstance(x, str):
-                x = x.encode('utf-8')
-            return hashlib.md5(x).hexdigest()
-
-        hash_utf8 = md5_utf8
-
-    else:  # _algorithm == 'SHA'
-
-        def sha_utf8(x):
-            if isinstance(x, str):
-                x = x.encode('utf-8')
-            return hashlib.sha1(x).hexdigest()
-
-        hash_utf8 = sha_utf8
-
-    KD = lambda s, d: hash_utf8(f"{s}:{d}")
-
-    if hash_utf8 is None:
+    hash_name = {
+        'MD5': 'md5',
+        'MD5-SESS': 'md5',
+        'SHA': 'sha1',
+        'SHA-256': 'sha256',
+        'SHA-256-SESS': 'sha256',
+    }.get(_algorithm)
+    if hash_name is None:
         return None
 
-    entdig = None
-    p_parsed = urllib.parse.urlparse(url)
-    path = p_parsed.path
+    def hash_utf8(x):
+        if isinstance(x, str):
+            x = x.encode()
+        return hashlib.new(hash_name, x).hexdigest()
+
+    def KD(s, d):
+        return hash_utf8(f"{s}:{d}")
+
+    p_parsed = urlsplit(url)  # keeps ;params in the path, as sent
+    path = p_parsed.path or '/'  # what clients send for an empty path
     if p_parsed.query:
         path += '?' + p_parsed.query
 
@@ -362,20 +355,20 @@ def build_digest_header(method, url, username, password, state):
     else:
         nonce_count = 1
 
-    ncvalue = '%08x' % nonce_count
+    ncvalue = f'{nonce_count:08x}'
     s = str(nonce_count).encode('utf-8')
     s += nonce.encode('utf-8')
     s += time.ctime().encode('utf-8')
     s += os.urandom(8)
 
-    cnonce = hashlib.sha1(s).hexdigest()[:16]
-    if _algorithm == 'MD5-SESS':
+    cnonce = hashlib.sha1(s, usedforsecurity=False).hexdigest()[:16]
+    if _algorithm.endswith('-SESS'):
         HA1 = hash_utf8(f'{HA1}:{nonce}:{cnonce}')
 
     if qop is None:
         respdig = KD(HA1, f"{nonce}:{HA2}")
 
-    elif qop == 'auth' or 'auth' in qop.split(','):
+    elif 'auth' in [q.strip() for q in qop.split(',')]:
         noncebit = "{}:{}:{}:{}:{}".format(nonce, ncvalue, cnonce, 'auth', HA2)
         respdig = KD(HA1, noncebit)
 
@@ -384,42 +377,46 @@ def build_digest_header(method, url, username, password, state):
 
     last_nonce = nonce
 
-    base = 'username="%s", realm="%s", nonce="%s", uri="%s", ' 'response="%s"' % (
-        username,
-        realm,
-        nonce,
-        path,
-        respdig,
-    )
+    base = f'username="{username}", realm="{realm}", nonce="{nonce}", uri="{path}", response="{respdig}"'
     if opaque:
-        base += ', opaque="%s"' % opaque
+        base += f', opaque="{opaque}"'
     if algorithm:
-        base += ', algorithm="%s"' % algorithm
-    if entdig:
-        base += ', digest="%s"' % entdig
+        # not quoted, like qop and nc (RFC 7616, section 3.4)
+        base += f', algorithm={algorithm}'
     if qop:
         base += f', qop=auth, nc={ncvalue}, cnonce="{cnonce}"'
 
     state['last_nonce'] = last_nonce
     state['nonce_count'] = nonce_count
 
-    return 'Digest %s' % base
+    return f'Digest {base}'
 
 
-def urlopen(*args, **kwargs):
-    if sys.version_info >= (2, 7, 9) and not settings.VALIDATE_CERTS:
-        # ssl certs are not verified by default
-        # in versions prior to 2.7.9
+def verify_setting(value) -> bool:
+    """A "verify certificate" setting as stored in a config file or sent by
+    the UI: only an explicit off value turns the check off; a missing, empty
+    or unknown value keeps it on."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ('false', 'off', '0', 'no')
 
-        import ssl
+    return bool(value)
 
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
 
-        kwargs.setdefault('context', ctx)
+def urlopen(request: Request, *, verify: bool = True, **kwargs) -> HTTPResponse:
+    scheme: str = urlsplit(request.full_url).scheme
+    if scheme not in ('http', 'https'):
+        raise ValueError(f'Unsupported URL scheme: {scheme!r}')
 
-    return urllib.request.urlopen(*args, **kwargs)
+    if not verify:
+        # the caller's switch: no certificate or host-name check for this connection
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        kwargs['context'] = context
+
+    return _urlopen(request, **kwargs)  # noqa: S310
 
 
 def build_editable_mask_file(
@@ -432,9 +429,13 @@ def build_editable_mask_file(
     height = mask_lines[1]
     mask_lines = mask_lines[2:]
 
+    # a mask file that could not be read gives lines with no size, which the
+    # web UI sends back as they are unless the mask is edited
+    if width <= 0 or height <= 0:
+        return ''
+
     logging.debug(
-        'building editable %s mask for camera with id %s (%sx%s)'
-        % (mask_class, camera_id, width, height)
+        f'building editable {mask_class} mask for camera with id {camera_id} ({width}x{height})'
     )
 
     # horizontal rectangles
@@ -446,7 +447,7 @@ def build_editable_mask_file(
     else:
         rx = 0
 
-    rw = width / nx  # rectangle width
+    rw = width // nx  # rectangle width
 
     # vertical rectangles
     ny = mask_height = height * MASK_WIDTH // width  # number of rectangles
@@ -464,12 +465,16 @@ def build_editable_mask_file(
     # scale the mask vertically in case the aspect ratio has changed
     # since the last time the mask has been generated
     if ny == len(mask_lines):
-        line_index_func = lambda y: y
+
+        def line_index_func(y):
+            return y
 
     else:
-        line_index_func = lambda y: (len(mask_lines) - 1) * y / ny
 
-    rh = height / ny  # rectangle height
+        def line_index_func(y):
+            return (len(mask_lines) - 1) * y / ny
+
+    rh = height // ny  # rectangle height
 
     # draw the actual mask image content
     im = Image.new('L', (width, height), 255)  # all white
@@ -503,8 +508,7 @@ def build_editable_mask_file(
     # resize the image if necessary
     if capture_width and capture_height and im.size != (capture_width, capture_height):
         logging.debug(
-            'editable mask needs resizing from %sx%s to %sx%s'
-            % (im.size[0], im.size[1], capture_width, capture_height)
+            f'editable mask needs resizing from {im.size[0]}x{im.size[1]} to {capture_width}x{capture_height}'
         )
 
         im = im.resize((capture_width, capture_height))
@@ -516,13 +520,11 @@ def build_editable_mask_file(
 
 def build_mask_file_name(camera_id, mask_class):
     file_name = (
-        'mask_%s.pgm' % (camera_id)
+        f'mask_{camera_id}.pgm'
         if mask_class == 'motion'
         else f'mask_{camera_id}_{mask_class}.pgm'
     )
-    full_path = os.path.join(settings.CONF_PATH, file_name)
-
-    return full_path
+    return os.path.join(settings.CONF_PATH, file_name)
 
 
 def parse_editable_mask_file(
@@ -538,9 +540,11 @@ def parse_editable_mask_file(
         f'parsing editable mask {mask_class} for camera with id {camera_id}: {file_name}'
     )
 
-    # read the image file
+    # read the image file; Image.open() only reads the header, so load the
+    # pixels here too, as a file cut short (e.g. by a full disk) fails only then
     try:
         im = Image.open(file_name)
+        im.load()
 
     except Exception as e:
         logging.error(f'failed to read mask file {file_name}: {e}')
@@ -552,8 +556,7 @@ def parse_editable_mask_file(
         # resize the image if necessary
         if im.size != (capture_width, capture_height):
             logging.debug(
-                'editable mask needs resizing from %sx%s to %sx%s'
-                % (im.size[0], im.size[1], capture_width, capture_height)
+                f'editable mask needs resizing from {im.size[0]}x{im.size[1]} to {capture_width}x{capture_height}'
             )
 
             im = im.resize((capture_width, capture_height))
@@ -643,9 +646,8 @@ def call_subprocess(
     stdin=None,
     input=None,
     stdout=subprocess.PIPE,
-    stderr=DEV_NULL,
+    stderr=subprocess.DEVNULL,
     capture_output=False,
-    shell=False,
     cwd=None,
     timeout=None,
     check=True,
@@ -654,7 +656,8 @@ def call_subprocess(
     text=None,
     env=None,
 ) -> str:
-    """subprocess.run wrapper to return output as a decoded string"""
+    """subprocess.run wrapper to return output as a decoded string, never through
+    a shell"""
     return subprocess.run(
         args,
         stdin=stdin,
@@ -662,7 +665,7 @@ def call_subprocess(
         stdout=stdout,
         stderr=stderr,
         capture_output=capture_output,
-        shell=shell,
+        shell=False,
         cwd=cwd,
         timeout=timeout,
         check=check,
@@ -671,3 +674,80 @@ def call_subprocess(
         text=text,
         env=env,
     ).stdout.strip()
+
+
+_libcamera_v4l2_missing_reported = False
+
+
+def libcamera_v4l2_env() -> dict[str, str] | None:
+    """The environment for motion and v4l2-ctl, with libcamera's V4L2 layer preloaded
+
+    Raspberry Pi camera modules on the libcamera camera stack are seen as V4L2
+    devices through it (what libcamerify does). None, to inherit motionEye's own,
+    when libcamera_v4l2 is not set or the file is missing.
+    """
+    global _libcamera_v4l2_missing_reported
+
+    path = settings.LIBCAMERA_V4L2
+    if not path:
+        return None
+
+    if not os.path.isfile(path):
+        if not _libcamera_v4l2_missing_reported:
+            logging.error(f'libcamera_v4l2: {path} not found, starting without it')
+            _libcamera_v4l2_missing_reported = True
+
+        return None
+
+    env = dict(os.environ)
+    preload = [p for p in re.split(r'[\s:]+', env.get('LD_PRELOAD', '')) if p]
+    # already preloaded, e.g. with motionEye itself started under libcamerify
+    if not any(os.path.basename(p) == 'v4l2-compat.so' for p in preload):
+        preload.append(path)
+
+    env['LD_PRELOAD'] = ' '.join(preload)
+    return env
+
+
+def validate_paths(
+    *paths: str | None,
+    camera_id: str | None = None,
+    target_dir: str | None = None,
+) -> None:
+    # Obtain camera dir from optional named arguments
+    camera_dir: str | None = None
+    if target_dir is not None:
+        camera_dir = os.path.realpath(target_dir) + os.sep
+
+    elif camera_id is not None:
+        from motioneye.config import get_camera
+
+        camera_config: dict = get_camera(int(camera_id))
+        if is_local_motion_camera(camera_config):
+            camera_dir = os.path.realpath(camera_config['target_dir']) + os.sep
+
+    # Check paths which are not None or empty
+    for path in paths:
+        if path:
+            if path.startswith('/'):
+                raise HTTPError(
+                    403,
+                    f'Absolute path "{path}" detected',
+                    reason='Absolute path detected',
+                )
+
+            if '..' in path.split('/'):
+                raise HTTPError(
+                    403,
+                    f'Path traversal detected in "{path}"',
+                    reason='Path traversal detected',
+                )
+
+            if camera_dir is not None and not os.path.realpath(
+                os.path.join(camera_dir, path)
+            ).startswith(camera_dir):
+                raise HTTPError(
+                    403,
+                    f'Path "{path}" escapes camera directory "{camera_dir}"',
+                    reason='Path escapes camera directory',
+                )

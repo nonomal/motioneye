@@ -13,12 +13,12 @@ function makeCheckBox($input) {
         var text = $('<span class="check-box-text"><span>');
 
         function setOn() {
-            text.html('<img src="' + staticPath + 'img/IEC5007_On_Symbol.svg" style="width:70%;height:70%;padding:12%">');
+            text.html('<img src="' + staticPath + 'img/IEC5007_On_Symbol.svg">');
             mainDiv.addClass('on');
         }
 
         function setOff() {
-            text.html('<img src="' + staticPath + 'img/IEC5008_Off_Symbol.svg" style="width:70%;height:70%;padding:12%">');
+            text.html('<img src="' + staticPath + 'img/IEC5008_Off_Symbol.svg">');
             mainDiv.removeClass('on');
         }
 
@@ -40,22 +40,22 @@ function makeCheckBox($input) {
             }
         }
 
-        /* add event handers */
-        $this.change(update).change();
+        /* add event handlers */
+        $this.on('change', update).trigger('change');
 
         mainDiv.on('click', function () {
             $this[0].checked = !$this[0].checked;
-            $this.change();
+            $this.trigger('change');
         });
 
         /* make the element focusable */
         mainDiv[0].tabIndex = 0;
 
         /* handle the key events */
-        mainDiv.keydown(function (e) {
+        mainDiv.on('keydown', function (e) {
             if (e.which === 13 || e.which === 32) {
                 $this[0].checked = !$this[0].checked;
-                $this.change();
+                $this.trigger('change');
 
                 return false;
             }
@@ -117,10 +117,6 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
             return pos;
         }
 
-        function getPos() {
-            return parseInt(cursor.position().left * 100 / bar.width());
-        }
-
         function valToPos(val) {
             return (val - minVal) * 100 / (maxVal - minVal);
         }
@@ -150,13 +146,13 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
         function bodyMouseUp(e) {
             bar[0]._mouseDown = false;
 
-            $('body').unbind('mousemove', bodyMouseMove);
-            $('body').unbind('mouseup', bodyMouseUp);
+            $('body').off('mousemove', bodyMouseMove);
+            $('body').off('mouseup', bodyMouseUp);
 
             cursorLabel.css('display', 'none');
             adjusting = false;
 
-            $this.change();
+            $this.trigger('change');
         }
 
         bar.mousedown(function (e) {
@@ -206,7 +202,7 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
             for (i = 0; i < ticks.length; i++) {
                 var tick = ticks[i];
                 var pos = valToPos(tick.value);
-                var span = $('<span class="slider-label" style="left: -9999px;">' + tick.label + '</span>');
+                var span = $('<span class="slider-label">' + tick.label + '</span>');
 
                 labels.append(span);
                 span.css('left', (pos - 10) + '%');
@@ -245,7 +241,7 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
         slider.addClass($this.attr('class'));
 
         /* handle input events */
-        $this.change(input2slider).change();
+        $this.on('change', input2slider).trigger('change');
 
         /* add the slider to the parent of the input */
         $this.after(slider);
@@ -254,7 +250,7 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
         slider.attr('tabIndex', 0);
 
         /* handle key events */
-        slider.keydown(function (e) {
+        slider.on('keydown', function (e) {
             switch (e.which) {
                 case 37: /* left */
                     if (snapMode == 1) { /* strict snapping */
@@ -269,7 +265,7 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
 
                         var origSnapMode = snapMode;
                         snapMode = 0;
-                        $this.val(val).change();
+                        $this.val(val).trigger('change');
                         snapMode = origSnapMode;
                     }
 
@@ -288,7 +284,7 @@ function makeSlider($input, minVal, maxVal, snapMode, ticks, ticksNumber, decima
 
                         var origSnapMode = snapMode;
                         snapMode = 0;
-                        $this.val(val).change();
+                        $this.val(val).trigger('change');
                         snapMode = origSnapMode;
                     }
 
@@ -339,117 +335,62 @@ function makeProgressBar($div) {
 
     /* validators */
 
-function makeTextValidator($input, required) {
-    if (required == null) {
-        required = true;
-    }
-
+function makeCustomValidator($input, isValidFunc, ignoreVisibility) {
     $input.each(function () {
-        var $this = $(this);
+        var element = this;
 
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            if (strVal.length === 0 && required) {
-                return false;
-            }
-
-            return true;
+        function isVisible(el) {
+            /* Check if element is visible by checking if it has dimensions and is not explicitly hidden */
+            /* This mimics jQuery's :visible selector behavior */
+            return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
+                   window.getComputedStyle(el).visibility !== 'hidden';
         }
-
-        var msg = i18n.gettext("Ĉi tiu kampo estas deviga");
 
         function validate() {
-            var strVal = $this.val();
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
+            var strVal = element.value || '';
+
+            /* An invisible element is considered always valid, unless ignoreVisibility is set */
+            var valid = (!ignoreVisibility && !isVisible(element)) || isValidFunc(strVal);
+
+            /* Handle validators that return error messages or true */
+            var isValidResult = (valid === true);
+            var errorMsg = isValidResult ? '' : (typeof valid === 'string' ? valid : i18n.gettext('enter a valid value'));
+
+            if (isValidResult) {
+                element.title = '';
+                element.classList.remove('error');
+                element.invalid = false;
             }
             else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
+                element.title = errorMsg;
+                element.classList.add('error');
+                element.invalid = true;
             }
         }
 
-        $this.addClass('validator');
-        $this.addClass('text-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
+        element.classList.add('validator');
 
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
+        /* Return if a previously assigned validator failed already */
+        var oldValidate = element.validate;
+        element.validate = function () {
+            if (oldValidate) {
+                if (!oldValidate.call(element)) {
+                    return;
+                }
+            }
+            validate();
+            return !element.invalid;
+        };
+
+        $(element).on('keyup', function () {this.validate();});
+        $(element).on('blur', function () {this.validate();});
+        $(element).on('change', function () {this.validate();}).trigger('change');
     });
 }
 
-function makeComboValidator($select, required) {
-    if (required == null) {
-        required = true;
-    }
-
-    $select.each(function () {
-        $this = $(this);
-
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            if (strVal.length === 0 && required) {
-                return false;
-            }
-
-            return true;
-        }
-
-        var msg = i18n.gettext("Ĉi tiu kampo estas deviga");
-
-        function validate() {
-            var strVal = $this.val() || '';
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
-        }
-
-        $this.addClass('validator');
-        $this.addClass('combo-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
+function makeRequiredValidator($input) {
+    makeCustomValidator($input, function (strVal) {
+        return strVal.length !== 0 || i18n.gettext("Ĉi tiu kampo estas deviga");
     });
 }
 
@@ -463,310 +404,84 @@ function makeNumberValidator($input, minVal, maxVal, floating, sign, required) {
     if (floating == null) {
         floating = false;
     }
-    if (sign == null) {
-        sign = false;
+    if (sign !== true && minVal < 0) {
+        minVal = 0;
     }
     if (required == null) {
         required = true;
     }
 
-    $input.each(function () {
-        var $this = $(this);
+    var msg = '';
+    if (floating) {
+        msg = i18n.gettext("enigu nombron");
+    }
+    else {
+        msg = i18n.gettext("enigu entjeran nombron");
+    }
+    if (isFinite(minVal)) {
+        if (isFinite(maxVal)) {
+            msg += i18n.gettext(" inter ") + minVal + i18n.gettext(" kaj ") + maxVal;
+        }
+        else {
+            msg += i18n.gettext(" pli ol ") + minVal;
+        }
+    }
+    else {
+        if (isFinite(maxVal)) {
+            msg += i18n.gettext(" malpli ol ") + maxVal;
+        }
+    }
 
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            if (strVal.length === 0 && !required) {
-                return true;
-            }
-
-            var numVal = parseInt(strVal);
-            if ('' + numVal != strVal) {
-                return false;
-            }
-
-            if (numVal < minVal || numVal > maxVal) {
-                return false;
-            }
-
-            if (!sign && numVal < 0) {
-                return false;
-            }
-
+    makeCustomValidator($input, function (strVal) {
+        if (strVal.length === 0 && !required) {
             return true;
         }
 
-        var msg = '';
-	if (!sign && floating)
-            msg = i18n.gettext("enigu pozitivan nombron");
-	else if (!sign && !floating)
-            msg = i18n.gettext("enigu pozitivan entjeran nombron");
-	else if (sign && floating)
-            msg = i18n.gettext("enigu nombron");
-	else
-            msg = i18n.gettext("enigu entjeran nombron");
-        if (isFinite(minVal)) {
-            if (isFinite(maxVal)) {
-                msg += i18n.gettext(" inter ") + minVal + i18n.gettext(" kaj ") + maxVal;
+        var numVal = floating ? parseFloat(strVal) : parseInt(strVal, 10);
+        if (floating) {
+            /* For floating-point numbers, validate that it's a valid finite number */
+            /* Note: trimming is necessary here because validation occurs before makeStrippedInput's change event */
+            var trimmed = strVal.trim();
+            if (trimmed === '' || isNaN(numVal) || !isFinite(numVal)) {
+                return msg;
             }
-            else {
-                msg += i18n.gettext(" pli ol ") + minVal;
+            /* Verify the string contains only valid numeric characters */
+            /* Accepts: integers, decimals, exponential notation, with optional sign */
+            if (!/^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) {
+                return msg;
             }
         }
         else {
-            if (isFinite(maxVal)) {
-                msg += i18n.gettext(" malpli ol ") + maxVal;
+            /* For integers, preserve original validation behavior */
+            /* This rejects non-integer inputs like '5.7' since parseInt('5.7', 10) returns 5, and '5' !== '5.7' */
+            if ('' + numVal !== strVal) {
+                return msg;
             }
         }
 
-        function validate() {
-            var strVal = $this.val();
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
+        if (numVal < minVal || numVal > maxVal) {
+            return msg;
         }
 
-        $this.addClass('validator');
-        $this.addClass('number-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
+        return true;
     });
 
     makeStrippedInput($input);
 }
 
 function makeTimeValidator($input) {
-    $input.each(function () {
-        var $this = $(this);
-
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            return strVal.match(new RegExp('^[0-2][0-9]:[0-5][0-9]$')) != null;
-        }
-
-        var msg = i18n.gettext("enigu validan tempon en la sekva formato: HH:MM");
-
-        function validate() {
-            var strVal = $this.val();
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
-        }
-
-        $this.timepicker({
-            closeOnWindowScroll: true,
-            selectOnBlur: true,
-            timeFormat: 'H:i',
-        });
-
-        $this.addClass('validator');
-        $this.addClass('time-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
+    makeCustomValidator($input, function (strVal) {
+        return strVal.match(new RegExp('^([01][0-9]|2[0-3]):[0-5][0-9]$')) !== null ||
+               i18n.gettext("enigu validan tempon en la sekva formato: HH:MM");
     });
 
     makeStrippedInput($input);
 }
 
 function makeUrlValidator($input) {
-    $input.each(function () {
-        var $this = $(this);
-
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            return strVal.match(new RegExp('^([a-zA-Z]+)://([\\w\-.]+)(:\\d+)?(/.*)?$')) != null;
-        }
-
-        var msg = i18n.gettext("enigu validan URL (ekz. http://ekzemplo.com:8080/cams/)");
-
-        function validate() {
-            var strVal = $this.val();
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
-        }
-
-        $this.addClass('validator');
-        $this.addClass('url-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
-    });
-}
-
-function makeFileValidator($input, required) {
-    if (required == null) {
-        required = true;
-    }
-
-    $input.each(function () {
-        var $this = $(this);
-
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            if (strVal.length === 0 && required) {
-                return false;
-            }
-
-            return true;
-        }
-
-        var msg = i18n.gettext("Ĉi tiu kampo estas deviga");
-
-        function validate() {
-            var strVal = $this.val();
-            if (isValid(strVal)) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', msg);
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
-        }
-
-        $this.addClass('validator');
-        $this.addClass('file-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
-    });
-}
-
-function makeCustomValidator($input, isValidFunc) {
-    $input.each(function () {
-        var $this = $(this);
-
-        function isValid(strVal) {
-            if (!$this.is(':visible')) {
-                return true; /* an invisible element is considered always valid */
-            }
-
-            return isValidFunc(strVal);
-        }
-
-        function validate() {
-            var strVal = $this.val();
-            var valid = isValid(strVal);
-            if (valid == true) {
-                $this.attr('title', '');
-                $this.removeClass('error');
-                $this[0].invalid = false;
-            }
-            else {
-                $this.attr('title', valid || 'enter a valid value');
-                $this.addClass('error');
-                $this[0].invalid = true;
-            }
-        }
-
-        $this.addClass('validator');
-        $this.addClass('custom-validator');
-        $this.each(function () {
-            var oldValidate = this.validate;
-            this.validate = function () {
-                if (oldValidate) {
-                    if (!oldValidate.call(this)) {
-                        return;
-                    }
-                }
-
-                validate();
-                return !this.invalid;
-            }
-        });
-
-        $this.keyup(function () {this.validate();});
-        $this.blur(function () {this.validate();});
-        $this.change(function () {this.validate();}).change();
+    makeCustomValidator($input, function (strVal) {
+        return strVal.match(new RegExp('^([a-zA-Z]+)://([\\w.-]+)(:\\d+)?(/.*)?$')) !== null ||
+               i18n.gettext("enigu validan URL (ekz. http://ekzemplo.com:8080/cams/)");
     });
 }
 
@@ -774,14 +489,8 @@ function makeCustomValidator($input, isValidFunc) {
     /* other input value processors */
 
 function makeStrippedInput($input) {
-    $input.change(function () {
-        this.value = $.trim(this.value);
-    });
-}
-
-function makeCharReplacer($input, oldChars, newStr) {
-    $input.change(function () {
-        this.value = this.value.replace(new RegExp('[' + oldChars + ']', 'g'), newStr);
+    $input.on('change', function () {
+        this.value = this.value.trim();
     });
 }
 
@@ -953,14 +662,19 @@ function makeModalDialogButtons(buttonsInfo) {
 
 function makeModalDialogTitleBar(options) {
     /* available options:
-     * * title: String
+     * * title: String (shown as text) or jQuery object
      * * closeButton: Boolean
      */
 
     var titleBar = $('<div class="modal-title-bar"></div>');
 
     var titleSpan = $('<span class="modal-title"></span>');
-    titleSpan.html(options.title || '');
+    if (options.title instanceof jQuery || options.title instanceof Node) {
+        titleSpan.append(options.title);
+    }
+    else {
+        titleSpan.text(options.title == null ? '' : String(options.title));
+    }
     if (options.closeButton) {
         titleSpan.css('margin', '0px 2em');
     }
@@ -978,7 +692,7 @@ function makeModalDialogTitleBar(options) {
 
 function runModalDialog(options) {
     /* available options:
-     * * title: String
+     * * title: String (shown as text) or jQuery object
      * * closeButton: Boolean
      * * content: any
      * * buttons: 'ok'|'yesno'|'okcancel'|Array
@@ -1006,7 +720,7 @@ function runModalDialog(options) {
 
     /* add supplied content */
     if (options.content) {
-        var contentWrapper = $('<div style="padding: 10px;"></div>');
+        var contentWrapper = $('<div class="modal-content"></div>');
         contentWrapper.append(options.content);
         content.append(contentWrapper);
     }
@@ -1093,11 +807,11 @@ function runModalDialog(options) {
 
         /* unbind html handlers */
 
-        $('html').unbind('keyup', handleKeyUp);
+        $('html').off('keyup', handleKeyUp);
     };
 
     /* bind key handlers */
-    $('html').bind('keyup', handleKeyUp);
+    $('html').on('keyup', handleKeyUp);
 
     /* and finally, show the dialog */
 
@@ -1120,7 +834,7 @@ function showPopupMessage(message, type) {
         clearTimeout(window._popupMessageTimeout);
     }
 
-    content.html(message);
+    content.text(message);
     content.addClass(type);
     container.html(content);
 

@@ -14,6 +14,7 @@
 html {
     height: 100%;
     -webkit-tap-highlight-color: transparent;
+    font-family: 'Maven Pro';
 }
 
 body {
@@ -26,6 +27,7 @@ body {
 select,
 input[type=text],
 input[type=password],
+input[type=time],
 textarea {
     box-sizing: border-box;
 }
@@ -49,10 +51,6 @@ textarea {
 
 
     /* layout */
-
-html {
-    font-family: 'Maven Pro';
-}
 
 div.page,
 div.header-container {
@@ -209,7 +207,6 @@ img.background-logo {
     top: 10em;
     opacity: 0.03;
     -webkit-user-select: none;
-    -moz-user-select: none;
     user-select: none;
 }
 
@@ -295,7 +292,6 @@ div.settings-section-title {
     background-color: rgba(100, 100, 100, 0.3);
     padding: 5px 0.5em 5px 5px;
     -webkit-user-select: none;
-    -moz-user-select: none;
     user-select: none;
 }
 
@@ -382,12 +378,14 @@ div.normal-button {
     font-size: 0.9em;
     border-radius: 3px;
     transition: all 0.1s linear;
-    width: 8em;
+    min-width: 7em;
+    padding-left: 0.5em;
+    padding-right: 0.5em;
 }
 
-div.update-button,
 div.backup-button,
 div.restore-button,
+div.edit-credentials-button,
 div.edit-mask-button,
 div.save-mask-button,
 div.clear-mask-button,
@@ -405,9 +403,9 @@ div.reboot-button {
     background: #c0392b;
 }
 
-div.update-button:HOVER,
 div.backup-button:HOVER,
 div.restore-button:HOVER,
+div.edit-credentials-button:HOVER,
 div.edit-mask-button:HOVER,
 div.save-mask-button:HOVER,
 div.clear-mask-button:HOVER,
@@ -420,9 +418,9 @@ div.reboot-button:HOVER {
     background: #D43F2F;
 }
 
-div.update-button:ACTIVE,
 div.backup-button:ACTIVE,
 div.restore-button:ACTIVE,
+div.edit-credentials-button:ACTIVE,
 div.edit-mask-button:ACTIVE,
 div.save-mask-button:ACTIVE,
 div.clear-mask-button:ACTIVE,
@@ -461,10 +459,6 @@ div.check-box.on.section:HOVER div.check-box-button {
     background-color: #3498db;
 }
 
-input[type=text].working-schedule.number {
-    width: 50px;
-}
-
 #diskUsageProgressBar {
     width: 90%;
 }
@@ -474,8 +468,27 @@ input[type=text].working-schedule.number {
 }
 
 div.hidden,
+select.hidden,
 tr.hidden {
     display: none !important;
+}
+
+div.secret-field {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+div.secret-field > input {
+    flex: 1;
+}
+
+span.secret-toggle {
+    cursor: pointer;
+    padding: 0 6px;
+    font-size: 15px;
+    user-select: none;
+    opacity: 0.6;
 }
 
 span.help-mark {
@@ -515,18 +528,10 @@ span.minimize {
     position: relative;
     top: -0.1em;
     transition: transform 0.1s linear;
-    -webkit-transform: rotate(90deg);
-    -moz-transform: rotate(90deg);
-    -ms-transform: rotate(90deg);
-    -o-transform: rotate(90deg);
     transform: rotate(90deg);
 }
 
 span.minimize.open {
-    -webkit-transform: rotate(0deg);
-    -moz-transform: rotate(0deg);
-    -ms-transform: rotate(0deg);
-    -o-transform: rotate(0deg);
     transform: rotate(0deg);
 }
 
@@ -538,14 +543,35 @@ table.login-dialog {
     font-size: 22px; /* always bigger, regardless of screen size */
 }
 
-table.add-camera-dialog {
+table.add-camera-dialog,
+table.edit-credentials-dialog {
     margin: auto;
+}
+
+ol.authorize-steps,
+ol.authorize-steps ~ p {
+    max-width: 30em;
+}
+
+ol.authorize-steps li {
+    margin-bottom: 0.5em;
 }
 
 table.add-camera-dialog select,
 table.add-camera-dialog input[type=text],
-table.add-camera-dialog input[type=password] {
+table.add-camera-dialog input[type=password],
+table.edit-credentials-dialog input[type=text],
+table.edit-credentials-dialog input[type=password] {
     width: 17em;
+}
+
+div.add-camera-progress {
+    text-align: center;
+    margin: 2px;
+}
+
+div.restore-progress {
+    text-align: center;
 }
 
 span#cameraMsgLabel {
@@ -770,7 +796,6 @@ div.picture-dialog-progress {
     height: 3em;
     border-radius: 0.3em;
     -webkit-user-select: none;
-    -moz-user-select: none;
     user-select: none;
     cursor: pointer;
 }
@@ -888,7 +913,6 @@ div.camera-frame {
     vertical-align: top;
     cursor: pointer;
     -webkit-user-select: none;
-    -moz-user-select: none;
     user-select: none;
     overflow: hidden;
 }
@@ -1131,6 +1155,31 @@ div.camera-top-button.multi-camera {
     background-position: -600% 0;
 }
 
+div.move-camera {
+    display: none;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 1;
+    width: 3em;
+    height: 3em;
+    background-color: rgba(0, 0, 0, 0.7);
+    background-size: cover;
+    border-radius: 50%;
+    background-image: url(../img/move-camera.svg);
+    cursor: grab;
+    touch-action: none;
+}
+
+div.camera-frame.dragging {
+    opacity: 0.85 !important;
+    z-index: 10;
+    transition: none;
+    pointer-events: none;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+}
+
 div.camera-overlay-bottom {
     bottom: 0;
     white-space: nowrap;
@@ -1185,12 +1234,20 @@ div.camera-action-button.snapshot {
     background-image: url(../img/camera-action-button-snapshot.svg);
 }
 
-div.camera-action-button.record-start {
-    background-image: url(../img/camera-action-button-record-start.svg);
+div.camera-action-button.eventstart {
+    background-image: url(../img/camera-action-button-eventstart.svg);
 }
 
-div.camera-action-button.record-stop {
-    background-image: url(../img/camera-action-button-record-stop.svg);
+div.camera-action-button.eventend {
+    background-image: url(../img/camera-action-button-eventend.svg);
+}
+
+div.camera-action-button.detectionpause {
+    background-image: url(../img/camera-action-button-detectionpause.svg);
+}
+
+div.camera-action-button.detectionstart {
+    background-image: url(../img/camera-action-button-detectionstart.svg);
 }
 
 div.camera-action-button.up {
@@ -1285,13 +1342,15 @@ div.camera-placeholder {
     right: 0;
     bottom: 0;
     left: 0;
-    text-align: center;
+    display: flex; /* centered, whatever the aspect ratio of the camera */
+    align-items: center;
+    justify-content: center;
     transition: opacity 0.2s ease;
 }
 
 img.no-camera {
-    margin-top: 20%;
     width: 30%;
+    max-height: 80%;
     opacity: 0.8;
 }
 
@@ -1401,16 +1460,6 @@ img.camera-progress {
     div.page-container {
         font-size: 16px !important;
         margin-left: auto !important;
-    }
-
-    div.camera-frame {
-        width: 100% !important;
-    }
-
-    #layoutColumnsRow {
-        /* layout columns are ignored on small screens,
-         * so hide the prefs row as well */
-        display: none !important;
     }
 }
 

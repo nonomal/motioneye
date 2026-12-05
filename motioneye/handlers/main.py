@@ -15,22 +15,14 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-from motioneye import config, motionctl, settings, update, utils
+from motioneye import motionctl, settings, update, utils
 from motioneye.handlers.base import BaseHandler
 
 __all__ = ('MainHandler',)
 
 
 class MainHandler(BaseHandler):
-    def get(self):
-        # additional config
-        main_sections = config.get_additional_structure(camera=False, separators=True)[
-            0
-        ]
-        camera_sections = config.get_additional_structure(camera=True, separators=True)[
-            0
-        ]
-
+    def get(self) -> None:
         motion_info = motionctl.find_motion()
         os_version = update.get_os_version()
 
@@ -39,14 +31,10 @@ class MainHandler(BaseHandler):
             frame=False,
             motion_version=motion_info[1] if motion_info else '(none)',
             os_version=' '.join(os_version),
-            enable_update=settings.ENABLE_UPDATE,
             enable_reboot=settings.ENABLE_REBOOT,
             add_remove_cameras=settings.ADD_REMOVE_CAMERAS,
-            main_sections=main_sections,
-            camera_sections=camera_sections,
             hostname=settings.SERVER_NAME,
             title=self.get_argument('title', None),
-            admin_username=config.get_main().get('@admin_username'),
             has_h264_omx_support=motionctl.has_h264_omx_support(),
             has_h264_v4l2m2m_support=motionctl.has_h264_v4l2m2m_support(),
             has_h264_nvenc_support=motionctl.has_h264_nvenc_support(),
@@ -57,4 +45,5 @@ class MainHandler(BaseHandler):
             has_hevc_qsv_support=motionctl.has_hevc_qsv_support(),
             has_motion=bool(motionctl.find_motion()[0]),
             mask_width=utils.MASK_WIDTH,
+            current_user=self.current_user,
         )
